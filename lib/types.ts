@@ -18,6 +18,7 @@ export interface VideoFormatOption {
   vUrl?: string;
   aUrl?: string;
   fallbackUrl?: string;
+  aFallbackUrl?: string;
 }
 
 export interface ExtractedVideo {

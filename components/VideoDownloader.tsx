@@ -4,6 +4,7 @@ import Image from "next/image";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useAuth } from "@clerk/nextjs";
 import { isClerkClientEnabled } from "@/lib/auth-config";
+import { getClientFFmpeg } from "@/lib/client-muxer";
 import type {
   ExtractedVideo,
   HistoryEntry,
@@ -17,6 +18,7 @@ const LOCAL_PREF_KEY = "ambilvideo:pref:v1";
 const LOCAL_STORE_EVENT = "ambilvideo:local-store";
 const MAX_LOCAL_HISTORY = 15;
 const EMPTY_HISTORY: HistoryEntry[] = [];
+const INVIDIOUS_CLIENT_BASE = "https://yt.chocolatemoo53.com";
 
 type RequestState =
   | { status: "idle" }
@@ -113,6 +115,47 @@ function detectPlatformFromUrl(input: string): PlatformName | null {
   }
 }
 
+function extractYouTubeId(input: string): string | null {
+  try {
+    const parsed = new URL(
+      input.startsWith("http://") || input.startsWith("https://")
+        ? input
+        : `https://${input}`
+    );
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes("youtu.be")) {
+      const id = parsed.pathname.replace(/^\/+/, "").split("/")[0];
+      return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (
+      host.includes("youtube.com") ||
+      host.includes("youtube-nocookie.com")
+    ) {
+      const v = parsed.searchParams.get("v");
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+      const m = parsed.pathname.match(
+        /^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})/
+      );
+      return m ? m[1] : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatDurationSeconds(seconds: unknown): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return "";
+  }
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
+}
+
 function formatBytes(bytes: number | null): string {
   if (!bytes || bytes <= 0) return "";
   const mb = bytes / (1024 * 1024);
@@ -134,40 +177,14 @@ function formatTimestamp(iso: string): string {
   }
 }
 
-function extractYouTubeId(input: string): string | null {
-  try {
-    const parsed = new URL(
-      input.startsWith("http://") || input.startsWith("https://")
-        ? input
-        : `https://${input}`
-    );
-    const host = parsed.hostname.toLowerCase();
-    if (host.includes("youtu.be")) {
-      const id = parsed.pathname.replace(/^\/+/, "").split("/")[0];
-      return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
-    }
-    if (host.includes("youtube.com") || host.includes("youtube-nocookie.com")) {
-      const v = parsed.searchParams.get("v");
-      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
-      const m = parsed.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})/);
-      return m ? m[1] : null;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function formatDurationSeconds(seconds: unknown): string {
-  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
-    return "";
-  }
-  const total = Math.floor(seconds);
-  const hrs = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
+function sanitizeClientFilename(title: string, ext: string): string {
+  const clean = title
+    .replace(/[\\/:*?"<>|\r\n]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80)
+    .replace(/[. ]+$/, "");
+  return `${clean || "ambilvideo"}.${ext || "mp4"}`;
 }
 
 interface InvidiousFormat {
@@ -194,40 +211,50 @@ async function extractYouTubeClientFallback(
   videoId: string,
   signal: AbortSignal
 ): Promise<ExtractedVideo | null> {
-  const base = "https://yt.chocolatemoo53.com";
   try {
-    const resp = await fetch(`${base}/api/v1/videos/${videoId}`, {
-      method: "GET",
-      signal,
-    });
+    const resp = await fetch(
+      `${INVIDIOUS_CLIENT_BASE}/api/v1/videos/${videoId}`,
+      {
+        method: "GET",
+        signal,
+      }
+    );
     if (!resp.ok) return null;
     const data = (await resp.json()) as InvidiousVideoPayload;
-    const adaptive = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
+    const adaptive = Array.isArray(data.adaptiveFormats)
+      ? data.adaptiveFormats
+      : [];
     const streams = Array.isArray(data.formatStreams) ? data.formatStreams : [];
     if (adaptive.length === 0 && streams.length === 0) return null;
 
     const audioCandidates: Array<VideoFormatOption & { abr: number }> = [];
     let bestAudioSize = 0;
-    let bestAudioUrl = "";
+    let bestAudioFallback = "";
 
     for (const fmt of adaptive) {
       const mime = String(fmt.type || "").toLowerCase();
       const container = String(fmt.container || "").toLowerCase();
       const url = String(fmt.url || "");
       const itag = String(fmt.itag || "");
-      if (!mime.startsWith("audio/") || !url.startsWith("https://") || !itag) continue;
+      if (!mime.startsWith("audio/") || !url.startsWith("https://") || !itag) {
+        continue;
+      }
       if (!["m4a", "mp4", "webm"].includes(container)) continue;
 
       const ext = container === "mp4" ? "m4a" : container;
       const clen = Number(fmt.clen || 0) || null;
       const abr = Math.round(Number(fmt.bitrate || 0) / 1000);
+      const localUrl = `${INVIDIOUS_CLIENT_BASE}/latest_version?id=${videoId}&itag=${itag}&local=true`;
       if (ext === "m4a" && (clen || 0) > bestAudioSize) {
         bestAudioSize = clen || 0;
-        bestAudioUrl = url;
+        bestAudioFallback = localUrl;
       }
       audioCandidates.push({
-        formatId: `extdirect`,
-        label: abr > 0 ? `Audio ${ext.toUpperCase()} ${abr} kbps` : `Audio ${ext.toUpperCase()}`,
+        formatId: `extdirect:${itag}`,
+        label:
+          abr > 0
+            ? `Audio ${ext.toUpperCase()} ${abr} kbps`
+            : `Audio ${ext.toUpperCase()}`,
         ext,
         type: "audio",
         resolution: 0,
@@ -235,23 +262,32 @@ async function extractYouTubeClientFallback(
         filesize: clen,
         needsMux: false,
         isPrimary: false,
-        vUrl: url,
-        fallbackUrl: `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+        fallbackUrl: localUrl,
       });
     }
 
-    if (!bestAudioUrl && audioCandidates.length > 0) {
-      bestAudioUrl = audioCandidates[0].vUrl || "";
+    if (!bestAudioFallback && audioCandidates.length > 0) {
+      bestAudioFallback = audioCandidates[0].fallbackUrl || "";
     }
 
-    const videoByRes = new Map<number, VideoFormatOption & { _score: number }>();
+    const videoByRes = new Map<
+      number,
+      VideoFormatOption & { _score: number }
+    >();
 
     for (const fmt of adaptive) {
       const mime = String(fmt.type || "").toLowerCase();
       const container = String(fmt.container || "").toLowerCase();
       const url = String(fmt.url || "");
       const itag = String(fmt.itag || "");
-      if (!mime.startsWith("video/") || !url.startsWith("https://") || !itag || !bestAudioUrl) continue;
+      if (
+        !mime.startsWith("video/") ||
+        !url.startsWith("https://") ||
+        !itag ||
+        !bestAudioFallback
+      ) {
+        continue;
+      }
       if (!["mp4", "webm"].includes(container)) continue;
 
       const qMatch = String(fmt.qualityLabel || "").match(/(\d{3,4})p/);
@@ -264,16 +300,21 @@ async function extractYouTubeClientFallback(
       }
       if (!res) continue;
 
-      const codecScore = mime.includes("avc1") ? 30 : mime.includes("vp9") ? 20 : 10;
+      const codecScore = mime.includes("avc1")
+        ? 30
+        : mime.includes("vp9")
+          ? 20
+          : 10;
       const clen = Number(fmt.clen || 0);
-      const score = (container === "mp4" ? 50 : 0) + codecScore + (clen > 0 ? 1 : 0);
+      const score =
+        (container === "mp4" ? 50 : 0) + codecScore + (clen > 0 ? 1 : 0);
       const prev = videoByRes.get(res);
       if (prev && prev._score >= score) continue;
 
       const estSize = clen > 0 ? clen + bestAudioSize : null;
       videoByRes.set(res, {
         _score: score,
-        formatId: "extmux",
+        formatId: `extmux:${itag}`,
         label: `Video ${res}p (MP4)`,
         ext: "mp4",
         type: "video",
@@ -281,9 +322,8 @@ async function extractYouTubeClientFallback(
         filesize: estSize,
         needsMux: true,
         isPrimary: false,
-        vUrl: url,
-        aUrl: bestAudioUrl,
-        fallbackUrl: `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+        fallbackUrl: `${INVIDIOUS_CLIENT_BASE}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+        aFallbackUrl: bestAudioFallback,
       });
     }
 
@@ -297,7 +337,7 @@ async function extractYouTubeClientFallback(
       if (!videoByRes.has(res)) {
         videoByRes.set(res, {
           _score: 10,
-          formatId: "extdirect",
+          formatId: `extdirect:${itag}`,
           label: `Video ${res}p (${container.toUpperCase()})`,
           ext: container,
           type: "video",
@@ -305,8 +345,7 @@ async function extractYouTubeClientFallback(
           filesize: null,
           needsMux: false,
           isPrimary: false,
-          vUrl: url,
-          fallbackUrl: `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+          fallbackUrl: `${INVIDIOUS_CLIENT_BASE}/latest_version?id=${videoId}&itag=${itag}&local=true`,
         });
       }
     }
@@ -339,9 +378,16 @@ async function extractYouTubeClientFallback(
     ];
     if (formats.length === 0) return null;
 
-    const thumbs = Array.isArray(data.videoThumbnails) ? data.videoThumbnails : [];
+    const thumbs = Array.isArray(data.videoThumbnails)
+      ? data.videoThumbnails
+      : [];
     const bestThumb =
-      thumbs.find((t) => t.quality === "maxresdefault" || t.quality === "sddefault" || t.quality === "high")?.url ||
+      thumbs.find(
+        (t) =>
+          t.quality === "maxresdefault" ||
+          t.quality === "sddefault" ||
+          t.quality === "high"
+      )?.url ||
       thumbs[0]?.url ||
       `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
@@ -359,21 +405,59 @@ async function extractYouTubeClientFallback(
   }
 }
 
-function buildDownloadHref(
+async function fetchWithProgress(
+  url: string,
+  signal: AbortSignal,
+  onProgress: (loaded: number, total: number) => void
+): Promise<Uint8Array> {
+  const resp = await fetch(url, { signal });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const total = Number(resp.headers.get("Content-Length") || 0);
+  if (!resp.body) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    onProgress(buf.byteLength, buf.byteLength);
+    return buf;
+  }
+
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      loaded += value.byteLength;
+      onProgress(loaded, total);
+    }
+  }
+
+  const merged = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+function triggerBrowserDownload(blob: Blob, filename: string) {
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+}
+
+function buildServerDownloadHref(
   sourceUrl: string,
-  fmt: VideoFormatOption,
-  title: string
+  fmt: VideoFormatOption
 ): string {
-  if (fmt.formatId === "extmux" && fmt.vUrl && fmt.aUrl) {
-    return `/api/download?formatId=extmux&mode=mux&vUrl=${encodeURIComponent(
-      fmt.vUrl
-    )}&aUrl=${encodeURIComponent(fmt.aUrl)}&title=${encodeURIComponent(title)}`;
-  }
-  if (fmt.formatId === "extdirect" && fmt.vUrl) {
-    return `/api/download?formatId=extdirect&mode=direct&vUrl=${encodeURIComponent(
-      fmt.vUrl
-    )}&ext=${encodeURIComponent(fmt.ext)}&title=${encodeURIComponent(title)}`;
-  }
   const mode = fmt.needsMux ? "mux" : "direct";
   return `/api/download?url=${encodeURIComponent(
     sourceUrl
@@ -434,9 +518,12 @@ export function VideoDownloader() {
   const [isSignedIn, setIsSignedIn] = useState(false);
   const [clipboardNotice, setClipboardNotice] = useState("");
   const [downloadNotice, setDownloadNotice] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+  const [clientDownloadId, setClientDownloadId] = useState<string | null>(null);
   const [thumbnailFailed, setThumbnailFailed] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const dlAbortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const detectedPlatform = detectPlatformFromUrl(urlInput);
@@ -522,6 +609,15 @@ export function VideoDownloader() {
     setRequestState({ status: "idle" });
   }
 
+  function cancelClientDownload() {
+    if (dlAbortRef.current) {
+      dlAbortRef.current.abort();
+      dlAbortRef.current = null;
+    }
+    setClientDownloadId(null);
+    setDownloadNotice("");
+  }
+
   async function extractVideo(targetUrl: string) {
     const cleanUrl = targetUrl.trim();
     if (!cleanUrl) {
@@ -546,6 +642,8 @@ export function VideoDownloader() {
     if (abortRef.current) {
       abortRef.current.abort();
     }
+    cancelClientDownload();
+
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -553,6 +651,7 @@ export function VideoDownloader() {
     setThumbnailFailed(false);
     setClipboardNotice("");
     setDownloadNotice("");
+    setDownloadError("");
     setRequestState({ status: "loading", platform });
 
     try {
@@ -609,12 +708,6 @@ export function VideoDownloader() {
   }
 
   function recordDownload(video: ExtractedVideo, fmt: VideoFormatOption) {
-    setDownloadNotice(
-      fmt.needsMux
-        ? `Menyiapkan ${fmt.label} (menggabungkan video dan audio), unduhan akan mulai otomatis.`
-        : `Memulai unduhan ${fmt.label}.`
-    );
-
     const meta = createEntryMeta();
     const newEntry: HistoryEntry = {
       id: meta.id,
@@ -656,6 +749,130 @@ export function VideoDownloader() {
     }
   }
 
+  async function handleClientFallbackDownload(
+    video: ExtractedVideo,
+    fmt: VideoFormatOption
+  ) {
+    if (!fmt.fallbackUrl) return;
+    if (dlAbortRef.current) {
+      dlAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    dlAbortRef.current = controller;
+    setClientDownloadId(fmt.formatId);
+    setDownloadError("");
+
+    try {
+      const filename = sanitizeClientFilename(video.title, fmt.ext);
+
+      if (fmt.formatId.startsWith("extdirect:") || !fmt.aFallbackUrl) {
+        setDownloadNotice(`Mengunduh ${fmt.label}...`);
+        const bytes = await fetchWithProgress(
+          fmt.fallbackUrl,
+          controller.signal,
+          (loaded, total) => {
+            if (total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              setDownloadNotice(`Mengunduh ${fmt.label}: ${pct}%`);
+            } else {
+              setDownloadNotice(
+                `Mengunduh ${fmt.label}: ${formatBytes(loaded)}`
+              );
+            }
+          }
+        );
+        const mime = fmt.type === "audio" ? "audio/mp4" : "video/mp4";
+        const copy = new Uint8Array(bytes);
+        triggerBrowserDownload(new Blob([copy], { type: mime }), filename);
+        recordDownload(video, fmt);
+        setDownloadNotice(`Unduhan ${fmt.label} selesai.`);
+        return;
+      }
+
+      if (fmt.filesize && fmt.filesize > 450 * 1024 * 1024) {
+        setDownloadNotice(
+          `Ukuran ${fmt.label} (${formatBytes(fmt.filesize)}) sangat besar untuk digabung di memori browser; disarankan pilih 1080p atau 720p jika gagal.`
+        );
+      }
+
+      setDownloadNotice("Memuat penggabung video di browser...");
+      const ffmpeg = await getClientFFmpeg();
+
+      const videoBytes = await fetchWithProgress(
+        fmt.fallbackUrl,
+        controller.signal,
+        (loaded, total) => {
+          if (total > 0) {
+            const pct = Math.min(100, Math.round((loaded / total) * 100));
+            setDownloadNotice(`Mengunduh track video (${fmt.label}): ${pct}%`);
+          } else {
+            setDownloadNotice(
+              `Mengunduh track video (${fmt.label}): ${formatBytes(loaded)}`
+            );
+          }
+        }
+      );
+
+      const audioBytes = await fetchWithProgress(
+        fmt.aFallbackUrl,
+        controller.signal,
+        (loaded, total) => {
+          if (total > 0) {
+            const pct = Math.min(100, Math.round((loaded / total) * 100));
+            setDownloadNotice(`Mengunduh track audio: ${pct}%`);
+          } else {
+            setDownloadNotice(`Mengunduh track audio: ${formatBytes(loaded)}`);
+          }
+        }
+      );
+
+      setDownloadNotice("Menggabungkan video dan audio menjadi MP4...");
+      await ffmpeg.writeFile("input_video", videoBytes);
+      await ffmpeg.writeFile("input_audio", audioBytes);
+      const exitCode = await ffmpeg.exec([
+        "-i",
+        "input_video",
+        "-i",
+        "input_audio",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "copy",
+        "output.mp4",
+      ]);
+
+      if (exitCode !== 0) {
+        throw new Error("Proses penggabungan video gagal.");
+      }
+
+      const outData = await ffmpeg.readFile("output.mp4");
+      await ffmpeg.deleteFile("input_video").catch(() => {});
+      await ffmpeg.deleteFile("input_audio").catch(() => {});
+      await ffmpeg.deleteFile("output.mp4").catch(() => {});
+
+      const rawBytes =
+        typeof outData === "string"
+          ? new TextEncoder().encode(outData)
+          : new Uint8Array(outData);
+      triggerBrowserDownload(new Blob([rawBytes], { type: "video/mp4" }), filename);
+      recordDownload(video, fmt);
+      setDownloadNotice(`Unduhan ${fmt.label} selesai.`);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return;
+      }
+      setDownloadNotice("");
+      setDownloadError(
+        `Gagal mengunduh ${fmt.label} di browser. Coba resolusi lebih kecil atau coba lagi.`
+      );
+    } finally {
+      if (dlAbortRef.current === controller) {
+        dlAbortRef.current = null;
+      }
+      setClientDownloadId(null);
+    }
+  }
+
   function removeHistoryItem(id: string) {
     const next = history.filter((item) => item.id !== id);
     persistLocalHistory(next);
@@ -687,7 +904,8 @@ export function VideoDownloader() {
     return formats;
   }
 
-  const readyVideo = requestState.status === "ready" ? requestState.video : null;
+  const readyVideo =
+    requestState.status === "ready" ? requestState.video : null;
   const primaryFormat = readyVideo
     ? resolvePrimaryFormat(readyVideo.formats, preferredType)
     : undefined;
@@ -696,6 +914,69 @@ export function VideoDownloader() {
       (f) => f.type === "video" && f.resolution === 1080
     )
   );
+
+  function renderDownloadAction(
+    video: ExtractedVideo,
+    fmt: VideoFormatOption,
+    isPrimaryCta: boolean
+  ) {
+    const labelText = isPrimaryCta ? `Unduh ${fmt.label}` : "Unduh";
+    const className = isPrimaryCta
+      ? "inline-flex items-center justify-center gap-2 min-h-[44px] px-5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors shrink-0"
+      : "inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] text-sm font-semibold hover:bg-[var(--surface-subtle)] disabled:opacity-60 transition-colors";
+
+    const icon = (
+      <svg
+        width={isPrimaryCta ? 16 : 15}
+        height={isPrimaryCta ? 16 : 15}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+        <polyline points="7 10 12 15 17 10" />
+        <line x1="12" x2="12" y1="15" y2="3" />
+      </svg>
+    );
+
+    if (fmt.fallbackUrl) {
+      const isDownloadingThis = clientDownloadId === fmt.formatId;
+      return (
+        <button
+          type="button"
+          disabled={clientDownloadId !== null}
+          onClick={() => void handleClientFallbackDownload(video, fmt)}
+          className={className}
+        >
+          {icon}
+          <span>{isDownloadingThis ? "Mengunduh..." : labelText}</span>
+        </button>
+      );
+    }
+
+    return (
+      <a
+        href={buildServerDownloadHref(video.sourceUrl, fmt)}
+        download
+        onClick={() => {
+          setDownloadNotice(
+            fmt.needsMux
+              ? `Menyiapkan ${fmt.label} (menggabungkan video dan audio), unduhan akan mulai otomatis.`
+              : `Memulai unduhan ${fmt.label}.`
+          );
+          recordDownload(video, fmt);
+        }}
+        className={className}
+      >
+        {icon}
+        <span>{labelText}</span>
+      </a>
+    );
+  }
 
   return (
     <div className="space-y-10">
@@ -986,42 +1267,34 @@ export function VideoDownloader() {
                       </div>
                     </div>
 
-                    <a
-                      href={buildDownloadHref(
-                        readyVideo.sourceUrl,
-                        primaryFormat,
-                        readyVideo.title
-                      )}
-                      download
-                      onClick={() => recordDownload(readyVideo, primaryFormat)}
-                      className="inline-flex items-center justify-center gap-2 min-h-[44px] px-5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-semibold hover:bg-[var(--accent-hover)] transition-colors shrink-0"
-                    >
-                      <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                        <polyline points="7 10 12 15 17 10" />
-                        <line x1="12" x2="12" y1="15" y2="3" />
-                      </svg>
-                      <span>Unduh {primaryFormat.label}</span>
-                    </a>
+                    {renderDownloadAction(readyVideo, primaryFormat, true)}
                   </div>
                 ) : null}
 
                 {downloadNotice ? (
-                  <p
+                  <div
                     role="status"
-                    className="text-xs px-3 py-2 rounded-lg border border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success-ink)]"
+                    className="flex flex-wrap items-center justify-between gap-2 text-xs px-3 py-2 rounded-lg border border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success-ink)]"
                   >
-                    {downloadNotice}
+                    <span>{downloadNotice}</span>
+                    {clientDownloadId ? (
+                      <button
+                        type="button"
+                        onClick={cancelClientDownload}
+                        className="underline font-semibold"
+                      >
+                        Batal
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {downloadError ? (
+                  <p
+                    role="alert"
+                    className="text-xs px-3 py-2 rounded-lg border border-[var(--error-border)] bg-[var(--error-bg)] text-[var(--error-ink)]"
+                  >
+                    {downloadError}
                   </p>
                 ) : null}
 
@@ -1031,15 +1304,12 @@ export function VideoDownloader() {
                   </p>
                   <ul className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-xl overflow-hidden bg-[var(--bg)]">
                     {getOrderedFormats(readyVideo.formats).map((fmt) => {
-                      const downloadHref = buildDownloadHref(
-                        readyVideo.sourceUrl,
-                        fmt,
-                        readyVideo.title
-                      );
                       const sizeLabel = formatBytes(fmt.filesize);
-                      const isSelectedPrimary =
-                        primaryFormat?.formatId === fmt.formatId &&
-                        primaryFormat?.ext === fmt.ext;
+                      const isSelectedPrimary = Boolean(
+                        primaryFormat &&
+                          primaryFormat.formatId === fmt.formatId &&
+                          primaryFormat.ext === fmt.ext
+                      );
 
                       return (
                         <li
@@ -1062,29 +1332,7 @@ export function VideoDownloader() {
                             ) : null}
                           </div>
 
-                          <a
-                            href={downloadHref}
-                            download
-                            onClick={() => recordDownload(readyVideo, fmt)}
-                            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] text-sm font-semibold hover:bg-[var(--surface-subtle)] transition-colors"
-                          >
-                            <svg
-                              width="15"
-                              height="15"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="2"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              aria-hidden="true"
-                            >
-                              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                              <polyline points="7 10 12 15 17 10" />
-                              <line x1="12" x2="12" y1="15" y2="3" />
-                            </svg>
-                            <span>Unduh</span>
-                          </a>
+                          {renderDownloadAction(readyVideo, fmt, false)}
                         </li>
                       );
                     })}

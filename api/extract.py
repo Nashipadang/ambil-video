@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import socket
+import sys
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler
@@ -115,7 +116,9 @@ def fetch_invidious_video(video_id: str) -> tuple[str, dict[str, Any]] | None:
                 data.get("adaptiveFormats") or data.get("formatStreams")
             ):
                 return base, data
-        except Exception:
+            print(f"[invidious] {base} empty formats: {list(data.keys()) if isinstance(data, dict) else type(data)}", file=sys.stderr)
+        except Exception as err:
+            print(f"[invidious] {base} failed: {err}", file=sys.stderr)
             continue
     return None
 
@@ -657,11 +660,15 @@ def run_ytdlp_extract(url: str, platform: str) -> tuple[dict[str, Any] | None, s
 
     attempts: list[dict[str, Any]] = [base_opts]
     if platform == "YouTube":
-        fallback_opts = dict(base_opts)
-        fallback_opts["extractor_args"] = {
-            "youtube": {"player_client": ["android_vr", "tv", "web"]}
-        }
-        attempts.append(fallback_opts)
+        for client_list in (
+            ["web_embedded", "tv_simply"],
+            ["android_vr", "tv", "web"],
+        ):
+            fallback_opts = dict(base_opts)
+            fallback_opts["extractor_args"] = {
+                "youtube": {"player_client": client_list}
+            }
+            attempts.append(fallback_opts)
 
     last_err = ""
     for opts in attempts:

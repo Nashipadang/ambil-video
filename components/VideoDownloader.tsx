@@ -134,7 +134,246 @@ function formatTimestamp(iso: string): string {
   }
 }
 
-function buildDownloadHref(sourceUrl: string, fmt: VideoFormatOption): string {
+function extractYouTubeId(input: string): string | null {
+  try {
+    const parsed = new URL(
+      input.startsWith("http://") || input.startsWith("https://")
+        ? input
+        : `https://${input}`
+    );
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes("youtu.be")) {
+      const id = parsed.pathname.replace(/^\/+/, "").split("/")[0];
+      return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (host.includes("youtube.com") || host.includes("youtube-nocookie.com")) {
+      const v = parsed.searchParams.get("v");
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+      const m = parsed.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})/);
+      return m ? m[1] : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatDurationSeconds(seconds: unknown): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return "";
+  }
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
+}
+
+interface InvidiousFormat {
+  itag?: string | number;
+  type?: string;
+  container?: string;
+  qualityLabel?: string;
+  size?: string;
+  clen?: string | number;
+  bitrate?: string | number;
+  url?: string;
+}
+
+interface InvidiousVideoPayload {
+  title?: string;
+  author?: string;
+  lengthSeconds?: number;
+  videoThumbnails?: Array<{ quality?: string; url?: string }>;
+  adaptiveFormats?: InvidiousFormat[];
+  formatStreams?: InvidiousFormat[];
+}
+
+async function extractYouTubeClientFallback(
+  videoId: string,
+  signal: AbortSignal
+): Promise<ExtractedVideo | null> {
+  const base = "https://yt.chocolatemoo53.com";
+  try {
+    const resp = await fetch(`${base}/api/v1/videos/${videoId}`, {
+      method: "GET",
+      signal,
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as InvidiousVideoPayload;
+    const adaptive = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
+    const streams = Array.isArray(data.formatStreams) ? data.formatStreams : [];
+    if (adaptive.length === 0 && streams.length === 0) return null;
+
+    const audioCandidates: Array<VideoFormatOption & { abr: number }> = [];
+    let bestAudioSize = 0;
+    let bestAudioUrl = "";
+
+    for (const fmt of adaptive) {
+      const mime = String(fmt.type || "").toLowerCase();
+      const container = String(fmt.container || "").toLowerCase();
+      const url = String(fmt.url || "");
+      const itag = String(fmt.itag || "");
+      if (!mime.startsWith("audio/") || !url.startsWith("https://") || !itag) continue;
+      if (!["m4a", "mp4", "webm"].includes(container)) continue;
+
+      const ext = container === "mp4" ? "m4a" : container;
+      const clen = Number(fmt.clen || 0) || null;
+      const abr = Math.round(Number(fmt.bitrate || 0) / 1000);
+      if (ext === "m4a" && (clen || 0) > bestAudioSize) {
+        bestAudioSize = clen || 0;
+        bestAudioUrl = url;
+      }
+      audioCandidates.push({
+        formatId: `extdirect`,
+        label: abr > 0 ? `Audio ${ext.toUpperCase()} ${abr} kbps` : `Audio ${ext.toUpperCase()}`,
+        ext,
+        type: "audio",
+        resolution: 0,
+        abr,
+        filesize: clen,
+        needsMux: false,
+        isPrimary: false,
+        vUrl: url,
+        fallbackUrl: `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+      });
+    }
+
+    if (!bestAudioUrl && audioCandidates.length > 0) {
+      bestAudioUrl = audioCandidates[0].vUrl || "";
+    }
+
+    const videoByRes = new Map<number, VideoFormatOption & { _score: number }>();
+
+    for (const fmt of adaptive) {
+      const mime = String(fmt.type || "").toLowerCase();
+      const container = String(fmt.container || "").toLowerCase();
+      const url = String(fmt.url || "");
+      const itag = String(fmt.itag || "");
+      if (!mime.startsWith("video/") || !url.startsWith("https://") || !itag || !bestAudioUrl) continue;
+      if (!["mp4", "webm"].includes(container)) continue;
+
+      const qMatch = String(fmt.qualityLabel || "").match(/(\d{3,4})p/);
+      let res = qMatch ? Number(qMatch[1]) : 0;
+      if (!res && fmt.size) {
+        const parts = String(fmt.size).split("x").map(Number);
+        if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
+          res = Math.min(parts[0], parts[1]);
+        }
+      }
+      if (!res) continue;
+
+      const codecScore = mime.includes("avc1") ? 30 : mime.includes("vp9") ? 20 : 10;
+      const clen = Number(fmt.clen || 0);
+      const score = (container === "mp4" ? 50 : 0) + codecScore + (clen > 0 ? 1 : 0);
+      const prev = videoByRes.get(res);
+      if (prev && prev._score >= score) continue;
+
+      const estSize = clen > 0 ? clen + bestAudioSize : null;
+      videoByRes.set(res, {
+        _score: score,
+        formatId: "extmux",
+        label: `Video ${res}p (MP4)`,
+        ext: "mp4",
+        type: "video",
+        resolution: res,
+        filesize: estSize,
+        needsMux: true,
+        isPrimary: false,
+        vUrl: url,
+        aUrl: bestAudioUrl,
+        fallbackUrl: `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+      });
+    }
+
+    for (const fmt of streams) {
+      const container = String(fmt.container || "mp4").toLowerCase();
+      const url = String(fmt.url || "");
+      const itag = String(fmt.itag || "");
+      if (!url.startsWith("https://") || !itag) continue;
+      const qMatch = String(fmt.qualityLabel || "").match(/(\d{3,4})p/);
+      const res = qMatch ? Number(qMatch[1]) : 360;
+      if (!videoByRes.has(res)) {
+        videoByRes.set(res, {
+          _score: 10,
+          formatId: "extdirect",
+          label: `Video ${res}p (${container.toUpperCase()})`,
+          ext: container,
+          type: "video",
+          resolution: res,
+          filesize: null,
+          needsMux: false,
+          isPrimary: false,
+          vUrl: url,
+          fallbackUrl: `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+        });
+      }
+    }
+
+    const videos = Array.from(videoByRes.values()).sort(
+      (a, b) => (b.resolution || 0) - (a.resolution || 0)
+    );
+    let primaryIdx = videos.findIndex((v) => v.resolution === 1080);
+    if (primaryIdx === -1 && videos.length > 0) primaryIdx = 0;
+    videos.forEach((v, i) => {
+      v.isPrimary = i === primaryIdx;
+    });
+
+    const dedupAudio: VideoFormatOption[] = [];
+    const seenAudioExt = new Set<string>();
+    for (const a of audioCandidates.sort((x, y) => y.abr - x.abr)) {
+      if (!seenAudioExt.has(a.ext)) {
+        seenAudioExt.add(a.ext);
+        dedupAudio.push(a);
+      }
+      if (dedupAudio.length >= 2) break;
+    }
+
+    const formats: VideoFormatOption[] = [
+      ...videos.map(({ _score, ...rest }) => {
+        void _score;
+        return rest;
+      }),
+      ...dedupAudio,
+    ];
+    if (formats.length === 0) return null;
+
+    const thumbs = Array.isArray(data.videoThumbnails) ? data.videoThumbnails : [];
+    const bestThumb =
+      thumbs.find((t) => t.quality === "maxresdefault" || t.quality === "sddefault" || t.quality === "high")?.url ||
+      thumbs[0]?.url ||
+      `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    return {
+      title: data.title || "Video YouTube",
+      author: data.author || "",
+      duration: formatDurationSeconds(data.lengthSeconds),
+      thumbnail: bestThumb,
+      platform: "YouTube",
+      sourceUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      formats,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildDownloadHref(
+  sourceUrl: string,
+  fmt: VideoFormatOption,
+  title: string
+): string {
+  if (fmt.formatId === "extmux" && fmt.vUrl && fmt.aUrl) {
+    return `/api/download?formatId=extmux&mode=mux&vUrl=${encodeURIComponent(
+      fmt.vUrl
+    )}&aUrl=${encodeURIComponent(fmt.aUrl)}&title=${encodeURIComponent(title)}`;
+  }
+  if (fmt.formatId === "extdirect" && fmt.vUrl) {
+    return `/api/download?formatId=extdirect&mode=direct&vUrl=${encodeURIComponent(
+      fmt.vUrl
+    )}&ext=${encodeURIComponent(fmt.ext)}&title=${encodeURIComponent(title)}`;
+  }
   const mode = fmt.needsMux ? "mux" : "direct";
   return `/api/download?url=${encodeURIComponent(
     sourceUrl
@@ -330,6 +569,17 @@ export function VideoDownloader() {
         | null;
 
       if (!response.ok || !data || !("formats" in data)) {
+        const ytId = extractYouTubeId(cleanUrl);
+        if (ytId) {
+          const clientData = await extractYouTubeClientFallback(
+            ytId,
+            controller.signal
+          );
+          if (clientData) {
+            setRequestState({ status: "ready", video: clientData });
+            return;
+          }
+        }
         const message =
           data?.error ||
           "Gagal mengambil detail video. Pastikan tautan video bersifat publik.";
@@ -739,7 +989,8 @@ export function VideoDownloader() {
                     <a
                       href={buildDownloadHref(
                         readyVideo.sourceUrl,
-                        primaryFormat
+                        primaryFormat,
+                        readyVideo.title
                       )}
                       download
                       onClick={() => recordDownload(readyVideo, primaryFormat)}
@@ -782,7 +1033,8 @@ export function VideoDownloader() {
                     {getOrderedFormats(readyVideo.formats).map((fmt) => {
                       const downloadHref = buildDownloadHref(
                         readyVideo.sourceUrl,
-                        fmt
+                        fmt,
+                        readyVideo.title
                       );
                       const sizeLabel = formatBytes(fmt.filesize);
                       const isSelectedPrimary =

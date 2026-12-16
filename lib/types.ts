@@ -15,6 +15,9 @@ export interface VideoFormatOption {
   filesize: number | null;
   needsMux?: boolean;
   isPrimary?: boolean;
+  vUrl?: string;
+  aUrl?: string;
+  fallbackUrl?: string;
 }
 
 export interface ExtractedVideo {

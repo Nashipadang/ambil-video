@@ -24,6 +24,21 @@ from api.extract import (
 )
 
 
+def is_allowed_googlevideo_url(raw_url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(raw_url.strip())
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not re.match(r"^[a-z0-9-]+\.googlevideo\.com$", host):
+        return False
+    if parsed.path != "/videoplayback":
+        return False
+    return True
+
+
 def sanitize_filename(name: str, ext: str) -> str:
     clean = re.sub(r'[\\/:*?"<>|\r\n]+', "", name).strip()
     clean = re.sub(r"\s+", " ", clean)
@@ -306,6 +321,37 @@ class handler(BaseHTTPRequestHandler):
         source_url = (params.get("url") or [""])[0].strip()
         format_id = (params.get("formatId") or ["best"])[0].strip()
         mode = (params.get("mode") or ["direct"])[0].strip()
+
+        if format_id == "extmux":
+            v_url = (params.get("vUrl") or [""])[0].strip()
+            a_url = (params.get("aUrl") or [""])[0].strip()
+            title = (params.get("title") or ["ambilvideo"])[0].strip()
+            if not is_allowed_googlevideo_url(v_url) or not is_allowed_googlevideo_url(a_url):
+                self._send_text(400, "Stream media eksternal tidak diizinkan.")
+                return
+            if not self._stream_pipe_mux({
+                "videoUrl": v_url,
+                "audioUrl": a_url,
+                "userAgent": "Mozilla/5.0",
+                "title": title,
+            }):
+                self._send_text(422, "Gagal menggabungkan stream video dan audio.")
+            return
+
+        if format_id == "extdirect":
+            v_url = (params.get("vUrl") or [""])[0].strip()
+            title = (params.get("title") or ["ambilvideo"])[0].strip()
+            ext = (params.get("ext") or ["mp4"])[0].strip()
+            if not is_allowed_googlevideo_url(v_url):
+                self._send_text(400, "Stream media eksternal tidak diizinkan.")
+                return
+            self._stream_direct({
+                "streamUrl": v_url,
+                "headers": {"User-Agent": "Mozilla/5.0"},
+                "ext": ext,
+                "title": title,
+            })
+            return
 
         if not source_url:
             self._send_text(400, "Parameter url wajib diisi.")

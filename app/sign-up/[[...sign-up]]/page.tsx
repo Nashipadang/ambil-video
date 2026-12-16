@@ -1,0 +1,54 @@
+import Link from "next/link";
+import { SignUp } from "@clerk/nextjs";
+import { isClerkClientEnabled } from "@/lib/auth-config";
+
+export default function SignUpPage() {
+  return (
+    <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--ink)]">
+      <header className="border-b border-[var(--border)] bg-[var(--surface)]">
+        <div className="mx-auto max-w-4xl px-4 sm:px-6 h-16 flex items-center justify-between">
+          <Link
+            href="/"
+            className="text-lg font-bold tracking-tight hover:opacity-80 transition-opacity"
+          >
+            AmbilVideo
+          </Link>
+          <Link
+            href="/"
+            className="inline-flex items-center min-h-[44px] px-4 text-sm font-medium border border-[var(--border)] rounded-lg hover:bg-[var(--bg)] transition-colors"
+          >
+            Kembali ke Pengunduh
+          </Link>
+        </div>
+      </header>
+
+      <main className="flex-1 flex items-center justify-center px-4 py-12">
+        {isClerkClientEnabled ? (
+          <SignUp
+            path="/sign-up"
+            routing="path"
+            signInUrl="/sign-in"
+            fallbackRedirectUrl="/"
+          />
+        ) : (
+          <section className="w-full max-w-md border border-[var(--border)] bg-[var(--surface)] rounded-xl p-6 space-y-4">
+            <h1 className="text-xl font-bold">Registrasi Belum Terhubung</h1>
+            <p className="text-sm text-[var(--muted)] leading-relaxed">
+              Anda tidak perlu mendaftar untuk mengunduh video. Fitur akun
+              opsional akan aktif otomatis setelah integrasi Clerk dipasang di
+              Vercel Marketplace.
+            </p>
+            <div className="pt-2 flex flex-wrap gap-3">
+              <Link
+                href="/"
+                className="inline-flex items-center justify-center min-h-[44px] px-5 rounded-lg text-sm font-semibold bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] transition-colors"
+              >
+                Unduh Video Sekarang
+              </Link>
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}

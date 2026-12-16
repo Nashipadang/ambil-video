@@ -1,0 +1,36 @@
+export type PlatformName =
+  | "YouTube"
+  | "Instagram"
+  | "TikTok"
+  | "X"
+  | "Facebook"
+  | "Web";
+
+export interface VideoFormatOption {
+  formatId: string;
+  label: string;
+  ext: string;
+  type: "video" | "audio";
+  filesize: number | null;
+}
+
+export interface ExtractedVideo {
+  title: string;
+  author: string;
+  duration: string;
+  thumbnail: string;
+  platform: PlatformName;
+  sourceUrl: string;
+  formats: VideoFormatOption[];
+}
+
+export interface HistoryEntry {
+  id: string;
+  title: string;
+  platform: PlatformName;
+  sourceUrl: string;
+  formatLabel: string;
+  savedAt: string;
+}
+
+export type PreferredType = "video" | "audio";

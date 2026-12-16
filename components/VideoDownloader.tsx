@@ -1,0 +1,815 @@
+"use client";
+
+import Image from "next/image";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useAuth } from "@clerk/nextjs";
+import { isClerkClientEnabled } from "@/lib/auth-config";
+import type {
+  ExtractedVideo,
+  HistoryEntry,
+  PlatformName,
+  PreferredType,
+  VideoFormatOption,
+} from "@/lib/types";
+
+const LOCAL_HISTORY_KEY = "ambilvideo:history:v1";
+const LOCAL_PREF_KEY = "ambilvideo:pref:v1";
+const LOCAL_STORE_EVENT = "ambilvideo:local-store";
+const MAX_LOCAL_HISTORY = 15;
+const EMPTY_HISTORY: HistoryEntry[] = [];
+
+type RequestState =
+  | { status: "idle" }
+  | { status: "loading"; platform: PlatformName }
+  | { status: "error"; message: string }
+  | { status: "ready"; video: ExtractedVideo };
+
+let cachedRawHistory: string | null = null;
+let cachedParsedHistory: HistoryEntry[] = EMPTY_HISTORY;
+
+function subscribeLocalStore(callback: () => void) {
+  window.addEventListener(LOCAL_STORE_EVENT, callback);
+  window.addEventListener("storage", callback);
+  return () => {
+    window.removeEventListener(LOCAL_STORE_EVENT, callback);
+    window.removeEventListener("storage", callback);
+  };
+}
+
+function getLocalHistorySnapshot(): HistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_HISTORY_KEY);
+    if (raw === cachedRawHistory) {
+      return cachedParsedHistory;
+    }
+    cachedRawHistory = raw;
+    if (!raw) {
+      cachedParsedHistory = EMPTY_HISTORY;
+      return cachedParsedHistory;
+    }
+    const parsed = JSON.parse(raw) as HistoryEntry[];
+    cachedParsedHistory = Array.isArray(parsed) ? parsed : EMPTY_HISTORY;
+    return cachedParsedHistory;
+  } catch {
+    return EMPTY_HISTORY;
+  }
+}
+
+function getServerHistorySnapshot(): HistoryEntry[] {
+  return EMPTY_HISTORY;
+}
+
+function getLocalPrefSnapshot(): PreferredType {
+  try {
+    return localStorage.getItem(LOCAL_PREF_KEY) === "audio" ? "audio" : "video";
+  } catch {
+    return "video";
+  }
+}
+
+function getServerPrefSnapshot(): PreferredType {
+  return "video";
+}
+
+function createEntryMeta(): { id: string; savedAt: string } {
+  const id =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Math.random().toString(36).slice(2)}-${new Date().getTime()}`;
+  return {
+    id,
+    savedAt: new Date().toISOString(),
+  };
+}
+
+function detectPlatformFromUrl(input: string): PlatformName | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(
+      trimmed.startsWith("http://") || trimmed.startsWith("https://")
+        ? trimmed
+        : `https://${trimmed}`
+    );
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes("youtube.com") || host.includes("youtu.be")) {
+      return "YouTube";
+    }
+    if (host.includes("instagram.com") || host.includes("instagr.am")) {
+      return "Instagram";
+    }
+    if (host.includes("tiktok.com")) {
+      return "TikTok";
+    }
+    if (host.includes("x.com") || host.includes("twitter.com")) {
+      return "X";
+    }
+    if (host.includes("facebook.com") || host.includes("fb.watch")) {
+      return "Facebook";
+    }
+    return "Web";
+  } catch {
+    return null;
+  }
+}
+
+function formatBytes(bytes: number | null): string {
+  if (!bytes || bytes <= 0) return "";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  const kb = bytes / 1024;
+  return `${Math.round(kb)} KB`;
+}
+
+function formatTimestamp(iso: string): string {
+  try {
+    return new Intl.DateTimeFormat("id-ID", {
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(iso));
+  } catch {
+    return "";
+  }
+}
+
+function ClerkSyncBridge({
+  onAuthChange,
+}: {
+  onAuthChange: (signedIn: boolean) => void;
+}) {
+  const { isSignedIn } = useAuth();
+  useEffect(() => {
+    onAuthChange(Boolean(isSignedIn));
+  }, [isSignedIn, onAuthChange]);
+  return null;
+}
+
+export function VideoDownloader() {
+  const [urlInput, setUrlInput] = useState("");
+  const [requestState, setRequestState] = useState<RequestState>({
+    status: "idle",
+  });
+  const localHistory = useSyncExternalStore(
+    subscribeLocalStore,
+    getLocalHistorySnapshot,
+    getServerHistorySnapshot
+  );
+  const localPref = useSyncExternalStore(
+    subscribeLocalStore,
+    getLocalPrefSnapshot,
+    getServerPrefSnapshot
+  );
+  const [remoteHistory, setRemoteHistory] = useState<HistoryEntry[] | null>(
+    null
+  );
+  const [remotePref, setRemotePref] = useState<PreferredType | null>(null);
+  const [isSignedIn, setIsSignedIn] = useState(false);
+  const [clipboardNotice, setClipboardNotice] = useState("");
+  const [thumbnailFailed, setThumbnailFailed] = useState(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const detectedPlatform = detectPlatformFromUrl(urlInput);
+  const history = isSignedIn && remoteHistory !== null ? remoteHistory : localHistory;
+  const preferredType = isSignedIn && remotePref !== null ? remotePref : localPref;
+
+  useEffect(() => {
+    if (!isClerkClientEnabled || !isSignedIn) return;
+    let active = true;
+    fetch("/api/history")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data || !data.authenticated) return;
+        if (Array.isArray(data.items)) {
+          setRemoteHistory(data.items);
+        }
+        if (data.preferredType === "audio" || data.preferredType === "video") {
+          setRemotePref(data.preferredType);
+        }
+      })
+      .catch(() => {
+        // Keep local state if account history fetch fails.
+      });
+    return () => {
+      active = false;
+    };
+  }, [isSignedIn]);
+
+  function persistLocalHistory(items: HistoryEntry[]) {
+    try {
+      localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(items));
+      window.dispatchEvent(new Event(LOCAL_STORE_EVENT));
+    } catch {
+      // Ignore quota errors.
+    }
+  }
+
+  function handlePreferredTypeChange(nextType: PreferredType) {
+    try {
+      localStorage.setItem(LOCAL_PREF_KEY, nextType);
+      window.dispatchEvent(new Event(LOCAL_STORE_EVENT));
+    } catch {
+      // Ignore storage errors.
+    }
+    if (isClerkClientEnabled && isSignedIn) {
+      setRemotePref(nextType);
+      fetch("/api/history", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferredType: nextType }),
+      }).catch(() => {});
+    }
+  }
+
+  async function handlePasteClipboard() {
+    setClipboardNotice("");
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.readText) {
+        setClipboardNotice("Tempel manual dengan Ctrl+V di kolom tautan.");
+        inputRef.current?.focus();
+        return;
+      }
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        setClipboardNotice("Clipboard masih kosong.");
+        return;
+      }
+      setUrlInput(text.trim());
+      inputRef.current?.focus();
+    } catch {
+      setClipboardNotice("Izin clipboard ditolak. Tempel manual dengan Ctrl+V.");
+      inputRef.current?.focus();
+    }
+  }
+
+  function cancelFetch() {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setRequestState({ status: "idle" });
+  }
+
+  async function extractVideo(targetUrl: string) {
+    const cleanUrl = targetUrl.trim();
+    if (!cleanUrl) {
+      setRequestState({
+        status: "error",
+        message:
+          "Masukkan tautan video Instagram, YouTube, atau TikTok terlebih dahulu.",
+      });
+      inputRef.current?.focus();
+      return;
+    }
+
+    if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+      setRequestState({
+        status: "error",
+        message: "Tautan harus diawali https:// atau http://.",
+      });
+      inputRef.current?.focus();
+      return;
+    }
+
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const platform = detectPlatformFromUrl(cleanUrl) || "Web";
+    setThumbnailFailed(false);
+    setClipboardNotice("");
+    setRequestState({ status: "loading", platform });
+
+    try {
+      const response = await fetch("/api/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: cleanUrl }),
+        signal: controller.signal,
+      });
+
+      const data = (await response.json().catch(() => null)) as
+        | (ExtractedVideo & { error?: string })
+        | { error?: string }
+        | null;
+
+      if (!response.ok || !data || !("formats" in data)) {
+        const message =
+          data?.error ||
+          "Gagal mengambil detail video. Pastikan tautan video bersifat publik.";
+        setRequestState({ status: "error", message });
+        return;
+      }
+
+      setRequestState({ status: "ready", video: data });
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return;
+      }
+      setRequestState({
+        status: "error",
+        message: "Koneksi ke server terputus. Periksa jaringan lalu coba lagi.",
+      });
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+    }
+  }
+
+  function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    void extractVideo(urlInput);
+  }
+
+  function recordDownload(video: ExtractedVideo, fmt: VideoFormatOption) {
+    const meta = createEntryMeta();
+    const newEntry: HistoryEntry = {
+      id: meta.id,
+      title: video.title,
+      platform: video.platform,
+      sourceUrl: video.sourceUrl,
+      formatLabel: fmt.label,
+      savedAt: meta.savedAt,
+    };
+
+    const nextLocal = [
+      newEntry,
+      ...history.filter((item) => item.sourceUrl !== newEntry.sourceUrl),
+    ].slice(0, MAX_LOCAL_HISTORY);
+    persistLocalHistory(nextLocal);
+
+    if (isClerkClientEnabled && isSignedIn) {
+      setRemoteHistory(nextLocal);
+      fetch("/api/history", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          entry: {
+            title: video.title,
+            platform: video.platform,
+            sourceUrl: video.sourceUrl,
+            formatLabel: fmt.label,
+          },
+          preferredType,
+        }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data && Array.isArray(data.items)) {
+            setRemoteHistory(data.items);
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function removeHistoryItem(id: string) {
+    const next = history.filter((item) => item.id !== id);
+    persistLocalHistory(next);
+
+    if (isClerkClientEnabled && isSignedIn) {
+      setRemoteHistory(next);
+      fetch(`/api/history?id=${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }).catch(() => {});
+    }
+  }
+
+  function clearHistory() {
+    persistLocalHistory([]);
+    if (isClerkClientEnabled && isSignedIn) {
+      setRemoteHistory([]);
+      fetch("/api/history", { method: "DELETE" }).catch(() => {});
+    }
+  }
+
+  function getOrderedFormats(formats: VideoFormatOption[]) {
+    return [...formats].sort((a, b) => {
+      if (a.type === preferredType && b.type !== preferredType) return -1;
+      if (a.type !== preferredType && b.type === preferredType) return 1;
+      return 0;
+    });
+  }
+
+  return (
+    <div className="space-y-10">
+      {isClerkClientEnabled ? (
+        <ClerkSyncBridge onAuthChange={setIsSignedIn} />
+      ) : null}
+
+      <section
+        id="unduh"
+        aria-labelledby="form-heading"
+        className="border border-[var(--border)] bg-[var(--surface)] rounded-2xl p-5 sm:p-7 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 id="form-heading" className="text-base font-semibold">
+            Tempel tautan video
+          </h2>
+          <div
+            role="group"
+            aria-label="Prioritas format unduhan"
+            className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1"
+          >
+            <button
+              type="button"
+              onClick={() => handlePreferredTypeChange("video")}
+              aria-pressed={preferredType === "video"}
+              className={`min-h-[36px] px-3 rounded-md text-xs font-medium transition-colors ${
+                preferredType === "video"
+                  ? "bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)]"
+                  : "text-[var(--muted)] hover:text-[var(--ink)]"
+              }`}
+            >
+              Prioritas Video
+            </button>
+            <button
+              type="button"
+              onClick={() => handlePreferredTypeChange("audio")}
+              aria-pressed={preferredType === "audio"}
+              className={`min-h-[36px] px-3 rounded-md text-xs font-medium transition-colors ${
+                preferredType === "audio"
+                  ? "bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)]"
+                  : "text-[var(--muted)] hover:text-[var(--ink)]"
+              }`}
+            >
+              Prioritas Audio
+            </button>
+          </div>
+        </div>
+
+        <form onSubmit={handleSubmit} noValidate className="space-y-3">
+          <label
+            htmlFor="video-url"
+            className="block text-sm font-medium text-[var(--muted)]"
+          >
+            URL Video (Instagram, YouTube, TikTok, atau platform publik lain)
+          </label>
+
+          <div className="flex flex-col sm:flex-row gap-3">
+            <div className="relative flex-1 flex items-center">
+              <input
+                ref={inputRef}
+                id="video-url"
+                name="video-url"
+                type="url"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="https://www.instagram.com/reel/... atau https://youtu.be/..."
+                className="w-full min-h-[48px] pl-4 pr-24 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono"
+              />
+              {detectedPlatform ? (
+                <span className="absolute right-3 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)]">
+                  {detectedPlatform}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handlePasteClipboard}
+                className="min-h-[48px] px-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] active:scale-[0.99] transition-colors inline-flex items-center gap-2"
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
+                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+                </svg>
+                <span>Tempel</span>
+              </button>
+
+              {urlInput ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUrlInput("");
+                    setClipboardNotice("");
+                    inputRef.current?.focus();
+                  }}
+                  aria-label="Hapus isi tautan"
+                  className="min-h-[48px] min-w-[48px] px-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors inline-flex items-center justify-center"
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M18 6 6 18M6 6l12 12" />
+                  </svg>
+                </button>
+              ) : null}
+
+              <button
+                type="submit"
+                disabled={requestState.status === "loading"}
+                className="flex-1 sm:flex-initial min-h-[48px] px-6 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-60 active:scale-[0.99] transition-colors"
+              >
+                {requestState.status === "loading"
+                  ? "Memproses..."
+                  : "Ambil Video"}
+              </button>
+            </div>
+          </div>
+
+          {clipboardNotice ? (
+            <p className="text-xs text-[var(--muted)]" role="status">
+              {clipboardNotice}
+            </p>
+          ) : null}
+        </form>
+
+        <div aria-live="polite" className="pt-2">
+          {requestState.status === "idle" ? (
+            <div className="border-t border-[var(--border)] pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[var(--muted)]">
+              <p>
+                Mendukung tautan publik Instagram Reels/Post, YouTube/Shorts,
+                TikTok, X, dan Facebook.
+              </p>
+              <p className="font-mono">Tanpa wajib login</p>
+            </div>
+          ) : null}
+
+          {requestState.status === "loading" ? (
+            <div className="border border-[var(--border)] bg-[var(--bg)] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  className="animate-spin text-[var(--accent)] shrink-0"
+                  aria-hidden="true"
+                >
+                  <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                </svg>
+                <p className="text-sm font-medium">
+                  Mengambil informasi video dari {requestState.platform}...
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={cancelFetch}
+                className="min-h-[44px] px-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-sm font-medium hover:bg-[var(--surface-subtle)] transition-colors"
+              >
+                Batalkan
+              </button>
+            </div>
+          ) : null}
+
+          {requestState.status === "error" ? (
+            <div
+              role="alert"
+              className="border border-[var(--error-border)] bg-[var(--error-bg)] text-[var(--error-ink)] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+            >
+              <div className="flex items-start gap-3">
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="mt-0.5 shrink-0"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="10" />
+                  <path d="M12 8v4M12 16h.01" />
+                </svg>
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold">
+                    Video tidak dapat diproses
+                  </p>
+                  <p className="text-sm leading-relaxed">
+                    {requestState.message}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void extractVideo(urlInput)}
+                className="min-h-[44px] px-4 rounded-lg border border-[var(--error-border)] bg-[var(--surface)] text-[var(--ink)] text-sm font-medium hover:bg-[var(--surface-subtle)] shrink-0 transition-colors"
+              >
+                Coba Lagi
+              </button>
+            </div>
+          ) : null}
+
+          {requestState.status === "ready" ? (
+            <div className="border-t border-[var(--border)] pt-5 grid grid-cols-1 md:grid-cols-[260px_1fr] gap-5 items-start">
+              <div className="w-full overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] aspect-video flex items-center justify-center">
+                {requestState.video.thumbnail && !thumbnailFailed ? (
+                  <Image
+                    src={requestState.video.thumbnail}
+                    alt={`Thumbnail untuk ${requestState.video.title}`}
+                    width={640}
+                    height={360}
+                    unoptimized
+                    referrerPolicy="no-referrer"
+                    onError={() => setThumbnailFailed(true)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <span className="text-xs font-mono text-[var(--muted)] px-3 text-center">
+                    Preview {requestState.video.platform}
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-4 min-w-0">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-[var(--muted)]">
+                    <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]">
+                      {requestState.video.platform}
+                    </span>
+                    {requestState.video.duration ? (
+                      <span>Durasi {requestState.video.duration}</span>
+                    ) : null}
+                    {requestState.video.author ? (
+                      <span className="truncate max-w-[220px]">
+                        Oleh {requestState.video.author}
+                      </span>
+                    ) : null}
+                  </div>
+                  <h3 className="text-base sm:text-lg font-bold leading-snug break-words">
+                    {requestState.video.title}
+                  </h3>
+                </div>
+
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-[var(--muted)]">
+                    Pilih format unduhan:
+                  </p>
+                  <ul className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-xl overflow-hidden bg-[var(--bg)]">
+                    {getOrderedFormats(requestState.video.formats).map(
+                      (fmt, idx) => {
+                        const downloadHref = `/api/download?url=${encodeURIComponent(
+                          requestState.video.sourceUrl
+                        )}&formatId=${encodeURIComponent(fmt.formatId)}`;
+                        const sizeLabel = formatBytes(fmt.filesize);
+                        const isPrimary = idx === 0;
+
+                        return (
+                          <li
+                            key={`${fmt.formatId}-${fmt.ext}`}
+                            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span className="text-sm font-semibold">
+                                {fmt.label}
+                              </span>
+                              {sizeLabel ? (
+                                <span className="text-xs font-mono text-[var(--muted)]">
+                                  {sizeLabel}
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <a
+                              href={downloadHref}
+                              download
+                              onClick={() =>
+                                recordDownload(requestState.video, fmt)
+                              }
+                              className={`inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-lg text-sm font-semibold transition-colors ${
+                                isPrimary
+                                  ? "bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
+                                  : "border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
+                              }`}
+                            >
+                              <svg
+                                width="15"
+                                height="15"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                <polyline points="7 10 12 15 17 10" />
+                                <line x1="12" x2="12" y1="15" y2="3" />
+                              </svg>
+                              <span>Unduh</span>
+                            </a>
+                          </li>
+                        );
+                      }
+                    )}
+                  </ul>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      <section
+        id="riwayat"
+        aria-labelledby="history-heading"
+        className="space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 id="history-heading" className="text-base font-semibold">
+              Riwayat Unduhan
+            </h2>
+            <p className="text-xs text-[var(--muted)] mt-0.5">
+              {isSignedIn
+                ? "Tersinkronisasi ke akun Anda."
+                : "Disimpan lokal di browser ini. Masuk akun jika ingin sinkronisasi antar perangkat."}
+            </p>
+          </div>
+
+          {history.length > 0 ? (
+            <button
+              type="button"
+              onClick={clearHistory}
+              className="min-h-[44px] px-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors"
+            >
+              Bersihkan Riwayat
+            </button>
+          ) : null}
+        </div>
+
+        {history.length === 0 ? (
+          <div className="border border-dashed border-[var(--border)] rounded-xl p-5 text-sm text-[var(--muted)]">
+            Belum ada riwayat unduhan. Hasil video yang Anda unduh akan muncul
+            di sini agar mudah diambil ulang.
+          </div>
+        ) : (
+          <ul className="divide-y divide-[var(--border)] border border-[var(--border)] bg-[var(--surface)] rounded-xl overflow-hidden">
+            {history.map((item) => (
+              <li
+                key={item.id}
+                className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="min-w-0 space-y-1">
+                  <p className="text-sm font-medium truncate">{item.title}</p>
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-[var(--muted)]">
+                    <span>{item.platform}</span>
+                    <span>{item.formatLabel}</span>
+                    {item.savedAt ? (
+                      <span>{formatTimestamp(item.savedAt)}</span>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrlInput(item.sourceUrl);
+                      void extractVideo(item.sourceUrl);
+                    }}
+                    className="min-h-[44px] px-3.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-xs font-medium hover:bg-[var(--surface-subtle)] transition-colors"
+                  >
+                    Ambil Ulang
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeHistoryItem(item.id)}
+                    aria-label={`Hapus riwayat ${item.title}`}
+                    className="min-h-[44px] min-w-[44px] px-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--muted)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors"
+                  >
+                    Hapus
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}

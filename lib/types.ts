@@ -11,7 +11,10 @@ export interface VideoFormatOption {
   label: string;
   ext: string;
   type: "video" | "audio";
+  resolution?: number | null;
   filesize: number | null;
+  needsMux?: boolean;
+  isPrimary?: boolean;
 }
 
 export interface ExtractedVideo {

@@ -134,6 +134,33 @@ function formatTimestamp(iso: string): string {
   }
 }
 
+function buildDownloadHref(sourceUrl: string, fmt: VideoFormatOption): string {
+  const mode = fmt.needsMux ? "mux" : "direct";
+  return `/api/download?url=${encodeURIComponent(
+    sourceUrl
+  )}&formatId=${encodeURIComponent(fmt.formatId)}&mode=${mode}`;
+}
+
+function resolvePrimaryFormat(
+  formats: VideoFormatOption[],
+  preferredType: PreferredType
+): VideoFormatOption | undefined {
+  if (formats.length === 0) return undefined;
+  if (preferredType === "audio") {
+    return (
+      formats.find((f) => f.type === "audio") ||
+      formats.find((f) => f.isPrimary) ||
+      formats[0]
+    );
+  }
+  return (
+    formats.find((f) => f.isPrimary) ||
+    formats.find((f) => f.type === "video" && f.resolution === 1080) ||
+    formats.find((f) => f.type === "video") ||
+    formats[0]
+  );
+}
+
 function ClerkSyncBridge({
   onAuthChange,
 }: {
@@ -167,14 +194,17 @@ export function VideoDownloader() {
   const [remotePref, setRemotePref] = useState<PreferredType | null>(null);
   const [isSignedIn, setIsSignedIn] = useState(false);
   const [clipboardNotice, setClipboardNotice] = useState("");
+  const [downloadNotice, setDownloadNotice] = useState("");
   const [thumbnailFailed, setThumbnailFailed] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const detectedPlatform = detectPlatformFromUrl(urlInput);
-  const history = isSignedIn && remoteHistory !== null ? remoteHistory : localHistory;
-  const preferredType = isSignedIn && remotePref !== null ? remotePref : localPref;
+  const history =
+    isSignedIn && remoteHistory !== null ? remoteHistory : localHistory;
+  const preferredType =
+    isSignedIn && remotePref !== null ? remotePref : localPref;
 
   useEffect(() => {
     if (!isClerkClientEnabled || !isSignedIn) return;
@@ -283,6 +313,7 @@ export function VideoDownloader() {
     const platform = detectPlatformFromUrl(cleanUrl) || "Web";
     setThumbnailFailed(false);
     setClipboardNotice("");
+    setDownloadNotice("");
     setRequestState({ status: "loading", platform });
 
     try {
@@ -328,6 +359,12 @@ export function VideoDownloader() {
   }
 
   function recordDownload(video: ExtractedVideo, fmt: VideoFormatOption) {
+    setDownloadNotice(
+      fmt.needsMux
+        ? `Menyiapkan ${fmt.label} (menggabungkan video dan audio), unduhan akan mulai otomatis.`
+        : `Memulai unduhan ${fmt.label}.`
+    );
+
     const meta = createEntryMeta();
     const newEntry: HistoryEntry = {
       id: meta.id,
@@ -390,12 +427,25 @@ export function VideoDownloader() {
   }
 
   function getOrderedFormats(formats: VideoFormatOption[]) {
-    return [...formats].sort((a, b) => {
-      if (a.type === preferredType && b.type !== preferredType) return -1;
-      if (a.type !== preferredType && b.type === preferredType) return 1;
-      return 0;
-    });
+    if (preferredType === "audio") {
+      return [...formats].sort((a, b) => {
+        if (a.type === "audio" && b.type !== "audio") return -1;
+        if (a.type !== "audio" && b.type === "audio") return 1;
+        return 0;
+      });
+    }
+    return formats;
   }
+
+  const readyVideo = requestState.status === "ready" ? requestState.video : null;
+  const primaryFormat = readyVideo
+    ? resolvePrimaryFormat(readyVideo.formats, preferredType)
+    : undefined;
+  const has1080 = Boolean(
+    readyVideo?.formats.some(
+      (f) => f.type === "video" && f.resolution === 1080
+    )
+  );
 
   return (
     <div className="space-y-10">
@@ -550,7 +600,7 @@ export function VideoDownloader() {
                 Mendukung tautan publik Instagram Reels/Post, YouTube/Shorts,
                 TikTok, X, dan Facebook.
               </p>
-              <p className="font-mono">Tanpa wajib login</p>
+              <p className="font-mono">Default 1080p atau tertinggi</p>
             </div>
           ) : null}
 
@@ -623,13 +673,13 @@ export function VideoDownloader() {
             </div>
           ) : null}
 
-          {requestState.status === "ready" ? (
+          {readyVideo ? (
             <div className="border-t border-[var(--border)] pt-5 grid grid-cols-1 md:grid-cols-[260px_1fr] gap-5 items-start">
               <div className="w-full overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] aspect-video flex items-center justify-center">
-                {requestState.video.thumbnail && !thumbnailFailed ? (
+                {readyVideo.thumbnail && !thumbnailFailed ? (
                   <Image
-                    src={requestState.video.thumbnail}
-                    alt={`Thumbnail untuk ${requestState.video.title}`}
+                    src={readyVideo.thumbnail}
+                    alt={`Thumbnail untuk ${readyVideo.title}`}
                     width={640}
                     height={360}
                     unoptimized
@@ -639,7 +689,7 @@ export function VideoDownloader() {
                   />
                 ) : (
                   <span className="text-xs font-mono text-[var(--muted)] px-3 text-center">
-                    Preview {requestState.video.platform}
+                    Preview {readyVideo.platform}
                   </span>
                 )}
               </div>
@@ -648,84 +698,144 @@ export function VideoDownloader() {
                 <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-[var(--muted)]">
                     <span className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--ink)]">
-                      {requestState.video.platform}
+                      {readyVideo.platform}
                     </span>
-                    {requestState.video.duration ? (
-                      <span>Durasi {requestState.video.duration}</span>
+                    {readyVideo.duration ? (
+                      <span>Durasi {readyVideo.duration}</span>
                     ) : null}
-                    {requestState.video.author ? (
+                    {readyVideo.author ? (
                       <span className="truncate max-w-[220px]">
-                        Oleh {requestState.video.author}
+                        Oleh {readyVideo.author}
                       </span>
                     ) : null}
                   </div>
                   <h3 className="text-base sm:text-lg font-bold leading-snug break-words">
-                    {requestState.video.title}
+                    {readyVideo.title}
                   </h3>
                 </div>
 
+                {primaryFormat ? (
+                  <div className="border border-[var(--border)] bg-[var(--bg)] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-medium text-[var(--muted)]">
+                        {preferredType === "audio"
+                          ? "Pilihan Utama (Audio)"
+                          : has1080
+                            ? "Pilihan Utama (1080p)"
+                            : "Pilihan Utama (Resolusi Tertinggi)"}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold">
+                          {primaryFormat.label}
+                        </span>
+                        {formatBytes(primaryFormat.filesize) ? (
+                          <span className="text-xs font-mono text-[var(--muted)]">
+                            {formatBytes(primaryFormat.filesize)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <a
+                      href={buildDownloadHref(
+                        readyVideo.sourceUrl,
+                        primaryFormat
+                      )}
+                      download
+                      onClick={() => recordDownload(readyVideo, primaryFormat)}
+                      className="inline-flex items-center justify-center gap-2 min-h-[44px] px-5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-sm font-semibold hover:bg-[var(--accent-hover)] transition-colors shrink-0"
+                    >
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                        <polyline points="7 10 12 15 17 10" />
+                        <line x1="12" x2="12" y1="15" y2="3" />
+                      </svg>
+                      <span>Unduh {primaryFormat.label}</span>
+                    </a>
+                  </div>
+                ) : null}
+
+                {downloadNotice ? (
+                  <p
+                    role="status"
+                    className="text-xs px-3 py-2 rounded-lg border border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success-ink)]"
+                  >
+                    {downloadNotice}
+                  </p>
+                ) : null}
+
                 <div className="space-y-2">
                   <p className="text-xs font-medium text-[var(--muted)]">
-                    Pilih format unduhan:
+                    Semua pilihan resolusi dan audio:
                   </p>
                   <ul className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-xl overflow-hidden bg-[var(--bg)]">
-                    {getOrderedFormats(requestState.video.formats).map(
-                      (fmt, idx) => {
-                        const downloadHref = `/api/download?url=${encodeURIComponent(
-                          requestState.video.sourceUrl
-                        )}&formatId=${encodeURIComponent(fmt.formatId)}`;
-                        const sizeLabel = formatBytes(fmt.filesize);
-                        const isPrimary = idx === 0;
+                    {getOrderedFormats(readyVideo.formats).map((fmt) => {
+                      const downloadHref = buildDownloadHref(
+                        readyVideo.sourceUrl,
+                        fmt
+                      );
+                      const sizeLabel = formatBytes(fmt.filesize);
+                      const isSelectedPrimary =
+                        primaryFormat?.formatId === fmt.formatId &&
+                        primaryFormat?.ext === fmt.ext;
 
-                        return (
-                          <li
-                            key={`${fmt.formatId}-${fmt.ext}`}
-                            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <span className="text-sm font-semibold">
-                                {fmt.label}
+                      return (
+                        <li
+                          key={`${fmt.formatId}-${fmt.ext}`}
+                          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                        >
+                          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                            <span className="text-sm font-semibold">
+                              {fmt.label}
+                            </span>
+                            {isSelectedPrimary ? (
+                              <span className="text-xs font-medium px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]">
+                                Utama
                               </span>
-                              {sizeLabel ? (
-                                <span className="text-xs font-mono text-[var(--muted)]">
-                                  {sizeLabel}
-                                </span>
-                              ) : null}
-                            </div>
+                            ) : null}
+                            {sizeLabel ? (
+                              <span className="text-xs font-mono text-[var(--muted)]">
+                                {sizeLabel}
+                              </span>
+                            ) : null}
+                          </div>
 
-                            <a
-                              href={downloadHref}
-                              download
-                              onClick={() =>
-                                recordDownload(requestState.video, fmt)
-                              }
-                              className={`inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-lg text-sm font-semibold transition-colors ${
-                                isPrimary
-                                  ? "bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
-                                  : "border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
-                              }`}
+                          <a
+                            href={downloadHref}
+                            download
+                            onClick={() => recordDownload(readyVideo, fmt)}
+                            className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] text-sm font-semibold hover:bg-[var(--surface-subtle)] transition-colors"
+                          >
+                            <svg
+                              width="15"
+                              height="15"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
                             >
-                              <svg
-                                width="15"
-                                height="15"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="2"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                aria-hidden="true"
-                              >
-                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                                <polyline points="7 10 12 15 17 10" />
-                                <line x1="12" x2="12" y1="15" y2="3" />
-                              </svg>
-                              <span>Unduh</span>
-                            </a>
-                          </li>
-                        );
-                      }
-                    )}
+                              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                              <polyline points="7 10 12 15 17 10" />
+                              <line x1="12" x2="12" y1="15" y2="3" />
+                            </svg>
+                            <span>Unduh</span>
+                          </a>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               </div>

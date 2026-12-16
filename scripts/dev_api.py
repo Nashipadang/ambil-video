@@ -8,12 +8,12 @@ from api.download import handler as DownloadHandler
 from api.extract import handler as ExtractHandler
 
 
-class LocalRouter(ExtractHandler):
+class LocalRouter(DownloadHandler, ExtractHandler):
     def do_GET(self):
         if self.path.startswith("/api/download"):
             DownloadHandler.do_GET(self)
             return
-        super().do_GET()
+        ExtractHandler.do_GET(self)
 
     def do_POST(self):
         if self.path.startswith("/api/extract"):

@@ -1,6 +1,8 @@
 import ipaddress
 import json
 import os
+import re
+import shutil
 import socket
 import urllib.parse
 import urllib.request
@@ -8,6 +10,32 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import yt_dlp
+
+
+def get_node_exe() -> str | None:
+    try:
+        import nodejs_wheel
+
+        root_dir = os.path.dirname(nodejs_wheel.__file__)
+        bin_dir = root_dir if os.name == "nt" else os.path.join(root_dir, "bin")
+        candidate = os.path.join(bin_dir, "node.exe" if os.name == "nt" else "node")
+        if os.path.isfile(candidate):
+            return candidate
+    except Exception:
+        pass
+    return shutil.which("node")
+
+
+def get_ffmpeg_exe() -> str | None:
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.isfile(exe):
+            return exe
+    except Exception:
+        pass
+    return shutil.which("ffmpeg")
 
 
 def detect_platform(url: str) -> str:
@@ -68,83 +96,311 @@ def format_duration(seconds: Any) -> str:
     return f"{mins}:{secs:02d}"
 
 
-def pick_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
-    raw_formats = info.get("formats") or []
-    progressive: list[dict[str, Any]] = []
-    audio_only: list[dict[str, Any]] = []
-    seen_video_keys: set[tuple[int, str]] = set()
-    seen_audio_keys: set[str] = set()
+def compute_resolution(fmt: dict[str, Any]) -> int:
+    width = int(fmt.get("width") or 0)
+    height = int(fmt.get("height") or 0)
+    if width > 0 and height > 0:
+        # Use shorter edge so vertical 1080x1920 reports 1080p, not 1920p.
+        return min(width, height)
+    return height or width
 
-    for fmt in raw_formats:
-        fmt_id = fmt.get("format_id")
-        ext = (fmt.get("ext") or "").lower()
-        url = fmt.get("url")
-        if not fmt_id or not url or not str(url).startswith(("http://", "https://")):
-            continue
-        if ext in ("mhtml", "none") or fmt.get("protocol") in ("m3u8", "m3u8_native", "http_dash_segments"):
-            continue
 
-        vcodec = fmt.get("vcodec") or "none"
-        acodec = fmt.get("acodec") or "none"
-        filesize = fmt.get("filesize") or fmt.get("filesize_approx") or 0
-        height = int(fmt.get("height") or 0)
-        abr = int(fmt.get("abr") or fmt.get("tbr") or 0)
+def codec_priority(vcodec: str) -> int:
+    vc = (vcodec or "").lower()
+    if vc.startswith("avc1") or "h264" in vc:
+        return 3
+    if vc.startswith("vp9") or vc.startswith("vp09"):
+        return 2
+    if vc.startswith("av01"):
+        return 1
+    return 0
 
-        if vcodec != "none" and acodec != "none" and ext in ("mp4", "webm", "mov"):
-            key = (height, ext)
-            if key in seen_video_keys:
-                continue
-            seen_video_keys.add(key)
-            label = f"Video {height}p ({ext.upper()})" if height > 0 else f"Video ({ext.upper()})"
-            progressive.append({
-                "formatId": str(fmt_id),
-                "label": label,
-                "ext": ext,
-                "type": "video",
-                "height": height,
-                "filesize": int(filesize) if filesize else None,
-            })
-        elif vcodec == "none" and acodec != "none" and ext in ("m4a", "mp3", "webm", "ogg", "opus"):
-            if ext in seen_audio_keys:
-                continue
-            seen_audio_keys.add(ext)
-            bitrate_text = f" {abr} kbps" if abr > 0 else ""
-            audio_only.append({
-                "formatId": str(fmt_id),
-                "label": f"Audio {ext.upper()}{bitrate_text}",
-                "ext": ext,
-                "type": "audio",
-                "height": 0,
-                "abr": abr,
-                "filesize": int(filesize) if filesize else None,
-            })
 
-    progressive.sort(key=lambda item: (item["height"], item["ext"] == "mp4"), reverse=True)
-    audio_only.sort(key=lambda item: (item.get("abr") or 0, item["ext"] == "m4a"), reverse=True)
+def mark_primary_format(formats: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    videos = [f for f in formats if f["type"] == "video"]
+    audios = [f for f in formats if f["type"] == "audio"]
 
-    combined = progressive[:4] + audio_only[:2]
+    videos.sort(key=lambda item: (item.get("resolution") or 0), reverse=True)
+    audios.sort(key=lambda item: (item.get("abr") or 0, item["ext"] == "m4a"), reverse=True)
 
-    if not combined and info.get("url"):
-        ext = (info.get("ext") or "mp4").lower()
-        combined.append({
-            "formatId": str(info.get("format_id") or "best"),
-            "label": f"Video ({ext.upper()})",
-            "ext": ext,
-            "type": "video",
-            "height": int(info.get("height") or 0),
-            "filesize": info.get("filesize") or info.get("filesize_approx"),
-        })
+    primary_idx = -1
+    for idx, item in enumerate(videos):
+        if item.get("resolution") == 1080:
+            primary_idx = idx
+            break
+    if primary_idx == -1 and videos:
+        primary_idx = 0
 
+    for idx, item in enumerate(videos):
+        item["isPrimary"] = idx == primary_idx
+    for item in audios:
+        item["isPrimary"] = False
+
+    ordered = videos + audios
     return [
         {
             "formatId": item["formatId"],
             "label": item["label"],
             "ext": item["ext"],
             "type": item["type"],
+            "resolution": item.get("resolution"),
             "filesize": item.get("filesize"),
+            "needsMux": bool(item.get("needsMux")),
+            "isPrimary": bool(item.get("isPrimary")),
         }
-        for item in combined
+        for item in ordered
     ]
+
+
+def pick_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_formats = info.get("formats") or []
+    can_mux = get_ffmpeg_exe() is not None
+
+    best_audio_size = 0
+    audio_candidates: list[dict[str, Any]] = []
+    video_by_resolution: dict[int, dict[str, Any]] = {}
+
+    for fmt in raw_formats:
+        fmt_id = fmt.get("format_id")
+        ext = (fmt.get("ext") or "").lower()
+        url = fmt.get("url")
+        protocol = fmt.get("protocol") or ""
+        if not fmt_id or not url or not str(url).startswith(("http://", "https://")):
+            continue
+        if ext in ("mhtml", "none") or protocol in ("m3u8", "m3u8_native", "http_dash_segments"):
+            continue
+
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        filesize = int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+        abr = int(fmt.get("abr") or fmt.get("tbr") or 0)
+
+        if vcodec == "none" and acodec != "none" and ext in ("m4a", "mp3", "webm", "ogg", "opus"):
+            if ext == "m4a" and filesize > best_audio_size:
+                best_audio_size = filesize
+            audio_candidates.append({
+                "formatId": str(fmt_id),
+                "label": f"Audio {ext.upper()} {abr} kbps" if abr > 0 else f"Audio {ext.upper()}",
+                "ext": ext,
+                "type": "audio",
+                "resolution": 0,
+                "abr": abr,
+                "filesize": filesize or None,
+                "needsMux": False,
+            })
+            continue
+
+        if vcodec != "none" and ext in ("mp4", "webm", "mov"):
+            has_audio = acodec != "none"
+            if not has_audio and not can_mux:
+                continue
+
+            res = compute_resolution(fmt)
+            if res <= 0:
+                continue
+
+            # Score: MP4 avc1 > MP4 other > WebM; prefer adaptive+mux over YouTube format 18 when ffmpeg is present
+            score = (
+                (20 if (not has_audio and can_mux) else (10 if has_audio else 0))
+                + (50 if ext == "mp4" else 0)
+                + codec_priority(vcodec) * 10
+                + (1 if filesize > 0 else 0)
+            )
+            existing = video_by_resolution.get(res)
+            if existing and existing["_score"] >= score:
+                continue
+
+            est_size = filesize
+            if not has_audio and est_size > 0 and best_audio_size > 0:
+                est_size += best_audio_size
+
+            display_ext = "MP4" if not has_audio or ext == "mp4" else ext.upper()
+            video_by_resolution[res] = {
+                "_score": score,
+                "formatId": str(fmt_id),
+                "label": f"Video {res}p ({display_ext})",
+                "ext": "mp4" if not has_audio else ext,
+                "type": "video",
+                "resolution": res,
+                "filesize": est_size or None,
+                "needsMux": not has_audio,
+            }
+
+    dedup_audio: dict[str, dict[str, Any]] = {}
+    for a in sorted(audio_candidates, key=lambda x: x["abr"], reverse=True):
+        if a["ext"] not in dedup_audio:
+            dedup_audio[a["ext"]] = a
+
+    videos = list(video_by_resolution.values())
+    audios = list(dedup_audio.values())[:2]
+
+    if not videos and info.get("url"):
+        ext = (info.get("ext") or "mp4").lower()
+        res = compute_resolution(info)
+        videos.append({
+            "formatId": str(info.get("format_id") or "best"),
+            "label": f"Video {res}p ({ext.upper()})" if res > 0 else f"Video ({ext.upper()})",
+            "ext": ext,
+            "type": "video",
+            "resolution": res,
+            "filesize": info.get("filesize") or info.get("filesize_approx"),
+            "needsMux": False,
+        })
+
+    return mark_primary_format(videos + audios)
+
+
+def extract_tiktok_tikwm(url: str) -> dict[str, Any] | None:
+    try:
+        endpoint = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": url, "hd": 1})
+        req = urllib.request.Request(
+            endpoint,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
+            return None
+        data = payload["data"]
+        formats: list[dict[str, Any]] = []
+        if data.get("hdplay"):
+            formats.append({
+                "formatId": "tikwm:hdplay",
+                "label": "Video 1080p HD (MP4)",
+                "ext": "mp4",
+                "type": "video",
+                "resolution": 1080,
+                "filesize": data.get("hd_size") or None,
+                "needsMux": False,
+            })
+        if data.get("play"):
+            formats.append({
+                "formatId": "tikwm:play",
+                "label": "Video 720p (MP4)",
+                "ext": "mp4",
+                "type": "video",
+                "resolution": 720,
+                "filesize": data.get("size") or None,
+                "needsMux": False,
+            })
+        if data.get("wmplay"):
+            formats.append({
+                "formatId": "tikwm:wmplay",
+                "label": "Video Watermark (MP4)",
+                "ext": "mp4",
+                "type": "video",
+                "resolution": 540,
+                "filesize": data.get("wm_size") or None,
+                "needsMux": False,
+            })
+        if data.get("music"):
+            formats.append({
+                "formatId": "tikwm:music",
+                "label": "Audio MP3",
+                "ext": "mp3",
+                "type": "audio",
+                "resolution": 0,
+                "abr": 128,
+                "filesize": None,
+                "needsMux": False,
+            })
+        if not formats:
+            return None
+
+        author_obj = data.get("author") or {}
+        author_name = author_obj.get("nickname") or author_obj.get("unique_id") or ""
+        return {
+            "title": (data.get("title") or "Video TikTok").strip(),
+            "author": author_name,
+            "duration": format_duration(data.get("duration")),
+            "thumbnail": data.get("cover") or data.get("origin_cover") or "",
+            "platform": "TikTok",
+            "sourceUrl": url,
+            "formats": mark_primary_format(formats),
+        }
+    except Exception:
+        return None
+
+
+def extract_instagram_embed(url: str) -> dict[str, Any] | None:
+    try:
+        clean = url.split("?")[0].rstrip("/")
+        match = re.search(r"/(reel|reels|p|tv)/([^/?#]+)", clean)
+        if not match:
+            return None
+        kind, shortcode = match.group(1), match.group(2)
+        segment = "reel" if kind in ("reel", "reels") else "p"
+        embed_url = f"https://www.instagram.com/{segment}/{shortcode}/embed/captioned/"
+        req = urllib.request.Request(
+            embed_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+
+        video_url = None
+        for pattern in (
+            r'"video_url"\s*:\s*("(?:[^"\\]|\\.)*")',
+            r'"contentUrl"\s*:\s*("(?:[^"\\]|\\.)*")',
+        ):
+            m = re.search(pattern, html)
+            if m:
+                candidate = json.loads(m.group(1)).replace("\\/", "/")
+                if candidate.startswith(("http://", "https://")):
+                    video_url = candidate
+                    break
+
+        if not video_url:
+            return None
+
+        thumb_url = ""
+        m_thumb = re.search(r'"thumbnailUrl"\s*:\s*("(?:[^"\\]|\\.)*")', html)
+        if m_thumb:
+            thumb_url = json.loads(m_thumb.group(1)).replace("\\/", "/")
+
+        author = ""
+        m_author = re.search(r'"owner"\s*:\s*\{[^}]*"username"\s*:\s*"([^"]+)"', html)
+        if m_author:
+            author = m_author.group(1)
+
+        title = f"Instagram {segment.upper()} {shortcode}"
+        m_cap = re.search(r'class="CaptionUsername"[^>]*>.*?</a>(.*?)</div>', html, re.S)
+        if m_cap:
+            stripped = re.sub(r"<[^>]+>", " ", m_cap.group(1))
+            stripped = re.sub(r"\s+", " ", stripped).strip()
+            if stripped:
+                title = stripped[:120]
+
+        formats = mark_primary_format([
+            {
+                "formatId": "ig:embed",
+                "label": "Video Asli (MP4)",
+                "ext": "mp4",
+                "type": "video",
+                "resolution": 1080,
+                "filesize": None,
+                "needsMux": False,
+            }
+        ])
+        return {
+            "title": title,
+            "author": author,
+            "duration": "",
+            "thumbnail": thumb_url,
+            "platform": "Instagram",
+            "sourceUrl": url,
+            "formats": formats,
+        }
+    except Exception:
+        return None
 
 
 def extract_via_remote(url: str, endpoint: str) -> dict[str, Any]:
@@ -161,7 +417,7 @@ def extract_via_remote(url: str, endpoint: str) -> dict[str, Any]:
 def map_ytdlp_error(msg: str, platform: str) -> str:
     lower = msg.lower()
     if "private" in lower or "login required" in lower or "sign in" in lower or "cookies" in lower:
-        return f"Konten {platform} bersifat privat atau meminta login/verifikasi bot dari server."
+        return f"Konten {platform} bersifat privat atau meminta verifikasi login/bot dari server."
     if "unavailable" in lower or "removed" in lower or "not found" in lower or "404" in lower:
         return "Video tidak ditemukan atau sudah dihapus oleh pemiliknya."
     if "429" in lower or "rate limit" in lower or "too many requests" in lower:
@@ -169,6 +425,60 @@ def map_ytdlp_error(msg: str, platform: str) -> str:
     if "unsupported url" in lower:
         return "Tautan ini belum didukung. Pastikan memakai link postingan video publik."
     return f"Gagal mengambil info video dari {platform}. Periksa tautan lalu coba lagi."
+
+
+def run_ytdlp_extract(url: str, platform: str) -> tuple[dict[str, Any] | None, str]:
+    base_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "extract_flat": False,
+        "socket_timeout": 20,
+    }
+    node_exe = get_node_exe()
+    if node_exe:
+        base_opts["js_runtimes"] = {"node": {"path": node_exe}}
+
+    proxy_url = os.environ.get("YTDLP_PROXY", "").strip()
+    if proxy_url:
+        base_opts["proxy"] = proxy_url
+
+    attempts: list[dict[str, Any]] = [base_opts]
+    if platform == "YouTube":
+        fallback_opts = dict(base_opts)
+        fallback_opts["extractor_args"] = {
+            "youtube": {"player_client": ["android_vr", "tv", "web"]}
+        }
+        attempts.append(fallback_opts)
+
+    last_err = ""
+    for opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if not info:
+                    continue
+                if "entries" in info and info["entries"]:
+                    info = next((e for e in info["entries"] if e), None) or info
+                formats = pick_formats(info)
+                has_video = any(f["type"] == "video" for f in formats)
+                if formats and (has_video or opts is attempts[-1]):
+                    return {
+                        "title": info.get("title") or f"Video {platform}",
+                        "author": info.get("uploader") or info.get("channel") or info.get("creator") or "",
+                        "duration": format_duration(info.get("duration")),
+                        "thumbnail": info.get("thumbnail") or "",
+                        "platform": platform,
+                        "sourceUrl": info.get("webpage_url") or url,
+                        "formats": formats,
+                    }, ""
+        except yt_dlp.utils.DownloadError as err:
+            last_err = str(err)
+        except Exception as err:
+            last_err = str(err)
+
+    return None, last_err
 
 
 def extract_video_metadata(url: str) -> tuple[int, dict[str, Any]]:
@@ -181,52 +491,27 @@ def extract_video_metadata(url: str) -> tuple[int, dict[str, Any]]:
     remote_endpoint = os.environ.get("EXTRACTOR_API_URL", "").strip()
     if remote_endpoint:
         try:
-            remote_data = extract_via_remote(url, remote_endpoint)
-            return 200, remote_data
+            return 200, extract_via_remote(url, remote_endpoint)
         except Exception:
             pass
 
-    ydl_opts: dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "extract_flat": False,
-        "socket_timeout": 20,
-        "nocheckcertificate": False,
-    }
+    data, last_err = run_ytdlp_extract(url, platform)
+    if data and data.get("formats"):
+        return 200, data
 
-    proxy_url = os.environ.get("YTDLP_PROXY", "").strip()
-    if proxy_url:
-        ydl_opts["proxy"] = proxy_url
+    if platform == "TikTok":
+        tikwm_data = extract_tiktok_tikwm(url)
+        if tikwm_data:
+            return 200, tikwm_data
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                return 422, {"error": f"Tidak ada data video yang ditemukan di {platform}."}
-            if "entries" in info and info["entries"]:
-                info = next((e for e in info["entries"] if e), None) or info
+    if platform == "Instagram":
+        ig_data = extract_instagram_embed(url)
+        if ig_data:
+            return 200, ig_data
 
-            formats = pick_formats(info)
-            if not formats:
-                return 422, {
-                    "error": f"Format unduhan langsung tidak tersedia untuk video {platform} ini."
-                }
-
-            return 200, {
-                "title": info.get("title") or f"Video {platform}",
-                "author": info.get("uploader") or info.get("channel") or info.get("creator") or "",
-                "duration": format_duration(info.get("duration")),
-                "thumbnail": info.get("thumbnail") or "",
-                "platform": platform,
-                "sourceUrl": info.get("webpage_url") or url,
-                "formats": formats,
-            }
-    except yt_dlp.utils.DownloadError as err:
-        return 422, {"error": map_ytdlp_error(str(err), platform)}
-    except Exception:
-        return 500, {"error": "Terjadi kesalahan saat memproses tautan. Coba lagi nanti."}
+    if last_err:
+        return 422, {"error": map_ytdlp_error(last_err, platform)}
+    return 422, {"error": f"Format unduhan tidak tersedia untuk video {platform} ini."}
 
 
 class handler(BaseHTTPRequestHandler):

@@ -19,6 +19,10 @@ const LOCAL_STORE_EVENT = "ambilvideo:local-store";
 const MAX_LOCAL_HISTORY = 15;
 const EMPTY_HISTORY: HistoryEntry[] = [];
 const INVIDIOUS_CLIENT_BASE = "https://yt.chocolatemoo53.com";
+const INVIDIOUS_COMPANIONS = [
+  "https://yt-comp3.chocolatemoo53.com",
+  "https://yt-comp1.chocolatemoo53.com",
+];
 
 type RequestState =
   | { status: "idle" }
@@ -244,7 +248,7 @@ async function extractYouTubeClientFallback(
       const ext = container === "mp4" ? "m4a" : container;
       const clen = Number(fmt.clen || 0) || null;
       const abr = Math.round(Number(fmt.bitrate || 0) / 1000);
-      const localUrl = `${INVIDIOUS_CLIENT_BASE}/latest_version?id=${videoId}&itag=${itag}&local=true`;
+      const localUrl = `${INVIDIOUS_COMPANIONS[0]}/companion/latest_version?id=${videoId}&itag=${itag}&local=true`;
       if (ext === "m4a" && (clen || 0) > bestAudioSize) {
         bestAudioSize = clen || 0;
         bestAudioFallback = localUrl;
@@ -322,7 +326,7 @@ async function extractYouTubeClientFallback(
         filesize: estSize,
         needsMux: true,
         isPrimary: false,
-        fallbackUrl: `${INVIDIOUS_CLIENT_BASE}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+        fallbackUrl: `${INVIDIOUS_COMPANIONS[0]}/companion/latest_version?id=${videoId}&itag=${itag}&local=true`,
         aFallbackUrl: bestAudioFallback,
       });
     }
@@ -345,7 +349,7 @@ async function extractYouTubeClientFallback(
           filesize: null,
           needsMux: false,
           isPrimary: false,
-          fallbackUrl: `${INVIDIOUS_CLIENT_BASE}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+          fallbackUrl: `${INVIDIOUS_COMPANIONS[0]}/companion/latest_version?id=${videoId}&itag=${itag}&local=true`,
         });
       }
     }
@@ -410,9 +414,30 @@ async function fetchWithProgress(
   signal: AbortSignal,
   onProgress: (loaded: number, total: number) => void
 ): Promise<Uint8Array> {
-  const resp = await fetch(url, { signal });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
+  const candidates = [url];
+  for (const host of INVIDIOUS_COMPANIONS.slice(1)) {
+    if (url.startsWith(INVIDIOUS_COMPANIONS[0])) {
+      candidates.push(url.replace(INVIDIOUS_COMPANIONS[0], host));
+    }
+  }
+
+  let resp: Response | null = null;
+  let lastErr: unknown = null;
+  for (const candidate of candidates) {
+    try {
+      const attempt = await fetch(candidate, { signal });
+      if (attempt.ok) {
+        resp = attempt;
+        break;
+      }
+      lastErr = new Error(`HTTP ${attempt.status}`);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") throw err;
+      lastErr = err;
+    }
+  }
+  if (!resp) {
+    throw lastErr instanceof Error ? lastErr : new Error("Gagal mengambil stream.");
   }
   const total = Number(resp.headers.get("Content-Length") || 0);
   if (!resp.body) {

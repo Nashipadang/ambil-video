@@ -20,7 +20,10 @@
 # production
 /build
 
-# misc
+# python
+__pycache__/
+*.py[cod]
+
 .DS_Store
 *.pem
 

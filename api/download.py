@@ -1,9 +1,8 @@
 import json
 import os
 import re
-import shutil
+import subprocess
 import sys
-import tempfile
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler
@@ -17,6 +16,8 @@ if _ROOT_DIR not in sys.path:
 
 from api.extract import (
     detect_platform,
+    extract_youtube_id,
+    fetch_invidious_video,
     get_ffmpeg_exe,
     get_node_exe,
     is_safe_public_url,
@@ -97,12 +98,17 @@ def resolve_ig_embed_stream(source_url: str) -> tuple[bool, dict[str, Any], str]
 
         for pattern in (
             r'"video_url"\s*:\s*("(?:[^"\\]|\\.)*")',
+            r'"playable_url"\s*:\s*("(?:[^"\\]|\\.)*")',
             r'"contentUrl"\s*:\s*("(?:[^"\\]|\\.)*")',
+            r'<meta\s+property="og:video"\s+content="([^"]+)"',
         ):
             m = re.search(pattern, html)
             if m:
-                candidate = json.loads(m.group(1)).replace("\\/", "/")
-                ok, err = is_safe_public_url(candidate)
+                raw_val = m.group(1)
+                candidate = (
+                    json.loads(raw_val) if raw_val.startswith('"') else raw_val
+                ).replace("\\/", "/").replace("&amp;", "&")
+                ok, _ = is_safe_public_url(candidate)
                 if ok:
                     return (
                         True,
@@ -119,11 +125,92 @@ def resolve_ig_embed_stream(source_url: str) -> tuple[bool, dict[str, Any], str]
         return False, {}, "Gagal mengambil stream Instagram."
 
 
+def resolve_invidious_targets(
+    source_url: str, itag: str, mux: bool
+) -> tuple[bool, dict[str, Any], str]:
+    video_id = extract_youtube_id(source_url)
+    if not video_id:
+        return False, {}, "ID video YouTube tidak valid."
+    fetched = fetch_invidious_video(video_id)
+    if not fetched:
+        return False, {}, "Gagal menghubungi server fallback YouTube."
+    base_url, data = fetched
+    title = str(data.get("title") or "youtube-video")
+
+    adaptive = data.get("adaptiveFormats") or []
+    streams = data.get("formatStreams") or []
+
+    selected = next(
+        (f for f in adaptive + streams if str(f.get("itag")) == itag and f.get("url")),
+        None,
+    )
+    if not selected:
+        return False, {}, "Format video yang dipilih tidak tersedia lagi."
+
+    stream_url = str(selected.get("url") or "")
+    container = str(selected.get("container") or "mp4").lower()
+    mime = str(selected.get("type") or "").lower()
+    is_audio = mime.startswith("audio/")
+    if is_audio and container == "mp4":
+        container = "m4a"
+
+    if not mux or is_audio or selected in streams:
+        return (
+            True,
+            {
+                "mode": "direct",
+                "streamUrl": stream_url,
+                "fallbackUrl": f"{base_url}/latest_version?id={video_id}&itag={itag}&local=true",
+                "headers": {"User-Agent": "Mozilla/5.0"},
+                "ext": container,
+                "title": title,
+            },
+            "",
+        )
+
+    best_audio = next(
+        (
+            f
+            for f in adaptive
+            if str(f.get("type") or "").lower().startswith("audio/")
+            and str(f.get("container") or "").lower() in ("m4a", "mp4")
+            and f.get("url")
+        ),
+        None,
+    ) or next(
+        (
+            f
+            for f in adaptive
+            if str(f.get("type") or "").lower().startswith("audio/") and f.get("url")
+        ),
+        None,
+    )
+    if not best_audio:
+        return False, {}, "Track audio tidak tersedia untuk video ini."
+
+    audio_itag = str(best_audio.get("itag") or "140")
+    return (
+        True,
+        {
+            "mode": "mux",
+            "videoUrl": stream_url,
+            "audioUrl": str(best_audio.get("url")),
+            "fallbackVideoUrl": f"{base_url}/latest_version?id={video_id}&itag={itag}&local=true",
+            "fallbackAudioUrl": f"{base_url}/latest_version?id={video_id}&itag={audio_itag}&local=true",
+            "userAgent": "Mozilla/5.0",
+            "ext": "mp4",
+            "title": title,
+        },
+        "",
+    )
+
+
 def build_ytdlp_attempts(platform: str) -> list[dict[str, Any]]:
     base: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "skip_download": True,
         "socket_timeout": 25,
     }
     node_exe = get_node_exe()
@@ -141,22 +228,16 @@ def build_ytdlp_attempts(platform: str) -> list[dict[str, Any]]:
     return attempts
 
 
-def resolve_download_target(source_url: str, format_id: str) -> tuple[bool, dict[str, Any], str]:
-    ok, reason = is_safe_public_url(source_url)
-    if not ok:
-        return False, {}, reason
-
-    if format_id.startswith("tikwm:"):
-        return resolve_tikwm_stream(source_url, format_id.split(":", 1)[1])
-
-    if format_id == "ig:embed":
-        return resolve_ig_embed_stream(source_url)
-
+def resolve_ytdlp_targets(
+    source_url: str, format_id: str, mux: bool
+) -> tuple[bool, dict[str, Any], str]:
     platform = detect_platform(source_url)
     for base_opts in build_ytdlp_attempts(platform):
         ydl_opts = dict(base_opts)
-        ydl_opts["skip_download"] = True
-        ydl_opts["format"] = format_id if format_id and format_id != "best" else "best[ext=mp4]/best"
+        if mux:
+            ydl_opts["format"] = f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/best"
+        else:
+            ydl_opts["format"] = format_id if format_id and format_id != "best" else "best[ext=mp4]/best"
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -166,36 +247,52 @@ def resolve_download_target(source_url: str, format_id: str) -> tuple[bool, dict
                 if "entries" in info and info["entries"]:
                     info = next((e for e in info["entries"] if e), None) or info
 
-                stream_url = info.get("url")
-                headers = info.get("http_headers") or {}
-                ext = info.get("ext") or "mp4"
-                title = info.get("title") or "ambilvideo"
+                title = str(info.get("title") or "ambilvideo")
+                requested = info.get("requested_formats") or []
+                if mux and len(requested) >= 2:
+                    v_fmt, a_fmt = requested[0], requested[1]
+                    v_url = str(v_fmt.get("url") or "")
+                    a_url = str(a_fmt.get("url") or "")
+                    if v_url.startswith(("http://", "https://")) and a_url.startswith(("http://", "https://")):
+                        ua = str((v_fmt.get("http_headers") or {}).get("User-Agent") or "Mozilla/5.0")
+                        return (
+                            True,
+                            {
+                                "mode": "mux",
+                                "videoUrl": v_url,
+                                "audioUrl": a_url,
+                                "userAgent": ua,
+                                "ext": "mp4",
+                                "title": title,
+                            },
+                            "",
+                        )
 
+                stream_url = str(info.get("url") or "")
+                headers = info.get("http_headers") or {}
+                ext = str(info.get("ext") or "mp4")
                 if not stream_url:
                     for fmt in info.get("formats") or []:
                         if str(fmt.get("format_id")) == str(format_id) and fmt.get("url"):
-                            stream_url = fmt.get("url")
+                            stream_url = str(fmt.get("url"))
                             headers = fmt.get("http_headers") or headers
-                            ext = fmt.get("ext") or ext
+                            ext = str(fmt.get("ext") or ext)
                             break
 
-                if not stream_url or not str(stream_url).startswith(("http://", "https://")):
-                    continue
-
-                safe_stream, _ = is_safe_public_url(str(stream_url))
-                if not safe_stream:
-                    continue
-
-                return (
-                    True,
-                    {
-                        "streamUrl": str(stream_url),
-                        "headers": headers,
-                        "ext": str(ext),
-                        "title": str(title),
-                    },
-                    "",
-                )
+                if stream_url.startswith(("http://", "https://")):
+                    safe_stream, _ = is_safe_public_url(stream_url)
+                    if safe_stream:
+                        return (
+                            True,
+                            {
+                                "mode": "direct",
+                                "streamUrl": stream_url,
+                                "headers": headers,
+                                "ext": ext,
+                                "title": title,
+                            },
+                            "",
+                        )
         except Exception:
             continue
 
@@ -219,15 +316,65 @@ class handler(BaseHTTPRequestHandler):
             self._send_text(400, reason)
             return
 
+        mux_requested = mode == "mux"
         platform = detect_platform(source_url)
-        if not format_id.startswith(("tikwm:", "ig:")) and (mode == "mux" or platform == "YouTube"):
-            self._handle_ytdlp_download(source_url, format_id, mux=(mode == "mux"))
+
+        if format_id.startswith("tikwm:"):
+            ok, target, err = resolve_tikwm_stream(source_url, format_id.split(":", 1)[1])
+            if not ok:
+                self._send_text(422, err)
+                return
+            self._stream_direct(target)
             return
 
-        ok, target, err = resolve_download_target(source_url, format_id)
+        if format_id == "ig:embed":
+            ok, target, err = resolve_ig_embed_stream(source_url)
+            if not ok:
+                self._send_text(422, err)
+                return
+            self._stream_direct(target)
+            return
+
+        if format_id.startswith("inv:"):
+            itag = re.sub(r"[^0-9]", "", format_id.split(":", 1)[1])
+            ok, target, err = resolve_invidious_targets(source_url, itag, mux_requested)
+            if not ok:
+                self._send_text(422, err)
+                return
+            if target.get("mode") == "mux":
+                self._stream_pipe_mux(target)
+            else:
+                self._stream_direct(target)
+            return
+
+        ok, target, err = resolve_ytdlp_targets(source_url, format_id, mux_requested)
+        if not ok and platform == "YouTube":
+            clean_itag = re.sub(r"[^0-9]", "", format_id)
+            if clean_itag:
+                ok, target, err = resolve_invidious_targets(source_url, clean_itag, mux_requested)
+
         if not ok:
             self._send_text(422, err)
             return
+
+        if target.get("mode") == "mux":
+            if self._stream_pipe_mux(target):
+                return
+            if platform == "YouTube":
+                clean_itag = re.sub(r"[^0-9]", "", format_id)
+                if clean_itag:
+                    ok2, inv_target, _ = resolve_invidious_targets(source_url, clean_itag, True)
+                    if ok2 and self._stream_pipe_mux(inv_target):
+                        return
+            self._send_text(422, "Gagal menggabungkan video dan audio dari platform sumber.")
+            return
+
+        self._stream_direct(target)
+
+    def _stream_direct(self, target: dict[str, Any]):
+        urls_to_try = [target["streamUrl"]]
+        if target.get("fallbackUrl"):
+            urls_to_try.append(target["fallbackUrl"])
 
         req_headers = {
             str(k): str(v)
@@ -237,146 +384,131 @@ class handler(BaseHTTPRequestHandler):
         if "User-Agent" not in req_headers:
             req_headers["User-Agent"] = "Mozilla/5.0"
 
-        upstream_req = urllib.request.Request(target["streamUrl"], headers=req_headers, method="GET")
         filename = sanitize_filename(target["title"], target["ext"])
-
         headers_sent = False
-        try:
-            with urllib.request.urlopen(upstream_req, timeout=30) as upstream:
-                content_type = upstream.headers.get("Content-Type") or "application/octet-stream"
-                content_length = upstream.headers.get("Content-Length")
+
+        for candidate_url in urls_to_try:
+            safe_u, _ = is_safe_public_url(candidate_url)
+            if not safe_u:
+                continue
+            upstream_req = urllib.request.Request(candidate_url, headers=req_headers, method="GET")
+            try:
+                with urllib.request.urlopen(upstream_req, timeout=30) as upstream:
+                    content_type = upstream.headers.get("Content-Type") or "application/octet-stream"
+                    content_length = upstream.headers.get("Content-Length")
+
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Disposition", build_content_disposition(filename))
+                    if content_length:
+                        self.send_header("Content-Length", content_length)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    headers_sent = True
+
+                    while True:
+                        chunk = upstream.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                return
+            except BrokenPipeError:
+                return
+            except Exception:
+                if headers_sent:
+                    return
+                continue
+
+        if not headers_sent:
+            self._send_text(502, "Koneksi ke server media terputus saat mengunduh.")
+
+    def _stream_pipe_mux(self, target: dict[str, Any]) -> bool:
+        ffmpeg_exe = get_ffmpeg_exe()
+        if not ffmpeg_exe:
+            return False
+
+        pairs = [(target["videoUrl"], target["audioUrl"])]
+        if target.get("fallbackVideoUrl") and target.get("fallbackAudioUrl"):
+            pairs.append((target["fallbackVideoUrl"], target["fallbackAudioUrl"]))
+
+        ua = str(target.get("userAgent") or "Mozilla/5.0")
+        filename = sanitize_filename(target["title"], "mp4")
+
+        for v_url, a_url in pairs:
+            safe_v, _ = is_safe_public_url(v_url)
+            safe_a, _ = is_safe_public_url(a_url)
+            if not safe_v or not safe_a:
+                continue
+
+            cmd = [
+                ffmpeg_exe,
+                "-loglevel",
+                "error",
+                "-user_agent",
+                ua,
+                "-i",
+                v_url,
+                "-user_agent",
+                ua,
+                "-i",
+                a_url,
+                "-c:v",
+                "copy",
+                "-c:a",
+                "copy",
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov",
+                "pipe:1",
+            ]
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            headers_sent = False
+            try:
+                assert proc.stdout is not None
+                first_chunk = proc.stdout.read(65536)
+                if not first_chunk:
+                    proc.wait(timeout=5)
+                    continue
 
                 self.send_response(200)
-                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Type", "video/mp4")
                 self.send_header("Content-Disposition", build_content_disposition(filename))
-                if content_length:
-                    self.send_header("Content-Length", content_length)
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 headers_sent = True
 
+                self.wfile.write(first_chunk)
+                self.wfile.flush()
+
                 while True:
-                    chunk = upstream.read(65536)
+                    chunk = proc.stdout.read(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
                     self.wfile.flush()
-        except BrokenPipeError:
-            return
-        except Exception:
-            if headers_sent:
-                return
-            if not format_id.startswith(("tikwm:", "ig:")):
-                self._handle_ytdlp_download(source_url, format_id, mux=False)
-                return
-            self._send_text(502, "Koneksi ke server media terputus saat mengunduh.")
 
-    def _handle_ytdlp_download(self, source_url: str, format_id: str, mux: bool):
-        ffmpeg_exe = get_ffmpeg_exe()
-        if mux and not ffmpeg_exe:
-            self._send_text(500, "FFmpeg tidak tersedia untuk menggabungkan video dan audio.")
-            return
+                proc.wait(timeout=5)
+                return True
+            except BrokenPipeError:
+                proc.kill()
+                return True
+            except Exception:
+                proc.kill()
+                if headers_sent:
+                    return True
+                continue
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
-        platform = detect_platform(source_url)
-        tmp_dir = tempfile.mkdtemp(prefix="ambilvideo_")
-        try:
-            out_template = os.path.join(tmp_dir, "output.%(ext)s")
-            title = "ambilvideo"
-            downloaded = False
-
-            for base_opts in build_ytdlp_attempts(platform):
-                ydl_opts = dict(base_opts)
-                ydl_opts["outtmpl"] = out_template
-                if mux:
-                    ydl_opts["ffmpeg_location"] = ffmpeg_exe
-                    ydl_opts["format"] = f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/best"
-                    ydl_opts["merge_output_format"] = "mp4"
-                else:
-                    ydl_opts["format"] = format_id if format_id and format_id != "best" else "best[ext=mp4]/best"
-
-                try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(source_url, download=True)
-                        if "entries" in info and info["entries"]:
-                            info = next((e for e in info["entries"] if e), None) or info
-                        title = (info or {}).get("title") or title
-                        downloaded = True
-                        break
-                except Exception:
-                    for leftover in os.listdir(tmp_dir):
-                        try:
-                            os.remove(os.path.join(tmp_dir, leftover))
-                        except Exception:
-                            pass
-                    continue
-
-            if not downloaded and not mux and platform == "YouTube" and ffmpeg_exe:
-                fallback_opts = dict(build_ytdlp_attempts(platform)[0])
-                fallback_opts.update({
-                    "outtmpl": out_template,
-                    "ffmpeg_location": ffmpeg_exe,
-                    "format": "bestvideo[height<=360][ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio",
-                    "merge_output_format": "mp4",
-                })
-                try:
-                    with yt_dlp.YoutubeDL(fallback_opts) as ydl:
-                        info = ydl.extract_info(source_url, download=True)
-                        if "entries" in info and info["entries"]:
-                            info = next((e for e in info["entries"] if e), None) or info
-                        title = (info or {}).get("title") or title
-                        downloaded = True
-                except Exception:
-                    pass
-
-            if not downloaded:
-                self._send_text(422, "Gagal mengunduh media dari platform sumber.")
-                return
-
-            files = [
-                os.path.join(tmp_dir, f)
-                for f in os.listdir(tmp_dir)
-                if os.path.isfile(os.path.join(tmp_dir, f))
-            ]
-            if not files:
-                self._send_text(500, "Berkas unduhan tidak ditemukan.")
-                return
-
-            output_file = max(files, key=os.path.getsize)
-            ext = os.path.splitext(output_file)[1].lstrip(".") or "mp4"
-            filename = sanitize_filename(title, ext)
-            file_size = os.path.getsize(output_file)
-
-            mime_map = {
-                "mp4": "video/mp4",
-                "webm": "video/webm",
-                "m4a": "audio/mp4",
-                "mp3": "audio/mpeg",
-            }
-            content_type = mime_map.get(ext.lower(), "application/octet-stream")
-
-            headers_sent = False
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Disposition", build_content_disposition(filename))
-            self.send_header("Content-Length", str(file_size))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            headers_sent = True
-
-            with open(output_file, "rb") as fp:
-                while True:
-                    chunk = fp.read(65536)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-        except BrokenPipeError:
-            return
-        except Exception:
-            if not headers_sent:
-                self._send_text(422, "Gagal menyiapkan berkas unduhan.")
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False
 
     def _send_text(self, status: int, text: str):
         raw = text.encode("utf-8")

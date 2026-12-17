@@ -5,6 +5,7 @@ import re
 import shutil
 import socket
 import sys
+import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler
@@ -452,13 +453,19 @@ def extract_youtube_invidious(url: str) -> dict[str, Any] | None:
 def extract_tiktok_tikwm(url: str) -> dict[str, Any] | None:
     try:
         endpoint = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": url, "hd": 1})
-        req = urllib.request.Request(
-            endpoint,
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        payload: dict[str, Any] = {}
+        for attempt in range(2):
+            req = urllib.request.Request(
+                endpoint,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if payload.get("code") == -1 and attempt == 0:
+                time.sleep(1.1)
+                continue
+            break
         if payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
             return None
         data = payload["data"]
@@ -509,11 +516,14 @@ def extract_tiktok_tikwm(url: str) -> dict[str, Any] | None:
 
         author_obj = data.get("author") or {}
         author_name = author_obj.get("nickname") or author_obj.get("unique_id") or ""
+        cover_url = str(data.get("cover") or data.get("origin_cover") or "")
+        if cover_url.startswith("/"):
+            cover_url = urllib.parse.urljoin("https://www.tikwm.com", cover_url)
         return {
             "title": (data.get("title") or "Video TikTok").strip(),
             "author": author_name,
             "duration": format_duration(data.get("duration")),
-            "thumbnail": data.get("cover") or data.get("origin_cover") or "",
+            "thumbnail": cover_url,
             "platform": "TikTok",
             "sourceUrl": url,
             "formats": mark_primary_format(formats),

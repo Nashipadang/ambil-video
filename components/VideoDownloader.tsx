@@ -409,6 +409,39 @@ async function extractYouTubeClientFallback(
   }
 }
 
+async function readResponseWithProgress(
+  resp: Response,
+  onProgress: (loaded: number, total: number) => void
+): Promise<Uint8Array> {
+  const total = Number(resp.headers.get("Content-Length") || 0);
+  if (!resp.body) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    onProgress(buf.byteLength, buf.byteLength);
+    return buf;
+  }
+
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      loaded += value.byteLength;
+      onProgress(loaded, total);
+    }
+  }
+
+  const merged = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 async function fetchWithProgress(
   url: string,
   signal: AbortSignal,
@@ -439,33 +472,41 @@ async function fetchWithProgress(
   if (!resp) {
     throw lastErr instanceof Error ? lastErr : new Error("Gagal mengambil stream.");
   }
-  const total = Number(resp.headers.get("Content-Length") || 0);
-  if (!resp.body) {
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    onProgress(buf.byteLength, buf.byteLength);
-    return buf;
-  }
+  return readResponseWithProgress(resp, onProgress);
+}
 
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      onProgress(loaded, total);
+function resolveMimeType(ext: string, headerType: string | null): string {
+  const cleanHeader = (headerType || "").split(";")[0].trim().toLowerCase();
+  if (
+    cleanHeader &&
+    !cleanHeader.startsWith("text/") &&
+    cleanHeader !== "application/octet-stream" &&
+    cleanHeader !== "application/json"
+  ) {
+    return cleanHeader;
+  }
+  if (ext === "mp3") return "audio/mpeg";
+  if (ext === "m4a") return "audio/mp4";
+  if (ext === "webm") return "video/webm";
+  if (ext === "ogg" || ext === "opus") return "audio/ogg";
+  return ext === "mp4" ? "video/mp4" : "application/octet-stream";
+}
+
+function extractFilenameFromDisposition(
+  disposition: string | null,
+  fallback: string
+): string {
+  if (!disposition) return fallback;
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1]).replace(/[\\/:*?"<>|\r\n]+/g, "") || fallback;
+    } catch {
+      return fallback;
     }
   }
-
-  const merged = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
+  const plainMatch = disposition.match(/filename="([^"]+)"/i);
+  return plainMatch?.[1]?.replace(/[\\/:*?"<>|\r\n]+/g, "") || fallback;
 }
 
 function triggerBrowserDownload(blob: Blob, filename: string) {
@@ -486,7 +527,9 @@ function buildServerDownloadHref(
   const mode = fmt.needsMux ? "mux" : "direct";
   return `/api/download?url=${encodeURIComponent(
     sourceUrl
-  )}&formatId=${encodeURIComponent(fmt.formatId)}&mode=${mode}`;
+  )}&formatId=${encodeURIComponent(fmt.formatId)}&mode=${mode}&type=${encodeURIComponent(
+    fmt.type
+  )}`;
 }
 
 function resolvePrimaryFormat(
@@ -898,6 +941,85 @@ export function VideoDownloader() {
     }
   }
 
+  async function handleServerDownload(
+    video: ExtractedVideo,
+    fmt: VideoFormatOption
+  ) {
+    if (dlAbortRef.current) {
+      dlAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    dlAbortRef.current = controller;
+    setClientDownloadId(fmt.formatId);
+    setDownloadError("");
+    setDownloadNotice(
+      fmt.needsMux
+        ? `Menyiapkan ${fmt.label} (menggabungkan video dan audio)...`
+        : `Menyiapkan unduhan ${fmt.label}...`
+    );
+
+    try {
+      const resp = await fetch(buildServerDownloadHref(video.sourceUrl, fmt), {
+        method: "GET",
+        signal: controller.signal,
+      });
+      const contentType = (resp.headers.get("Content-Type") || "").toLowerCase();
+
+      if (
+        !resp.ok ||
+        contentType.startsWith("text/") ||
+        contentType.includes("application/json")
+      ) {
+        const errText = await resp.text().catch(() => "");
+        const trimmed = errText.trim();
+        const message =
+          trimmed && !trimmed.startsWith("<") && trimmed.length <= 240
+            ? trimmed
+            : `Gagal mengunduh ${fmt.label} dari platform sumber.`;
+        throw new Error(message);
+      }
+
+      const bytes = await readResponseWithProgress(resp, (loaded, total) => {
+        if (total > 0) {
+          const pct = Math.min(100, Math.round((loaded / total) * 100));
+          setDownloadNotice(`Mengunduh ${fmt.label}: ${pct}%`);
+        } else if (loaded > 0) {
+          setDownloadNotice(`Mengunduh ${fmt.label}: ${formatBytes(loaded)}`);
+        }
+      });
+
+      if (bytes.byteLength === 0) {
+        throw new Error(`File ${fmt.label} kosong dari server.`);
+      }
+
+      const fallbackName = sanitizeClientFilename(video.title, fmt.ext);
+      const filename = extractFilenameFromDisposition(
+        resp.headers.get("Content-Disposition"),
+        fallbackName
+      );
+      const mime = resolveMimeType(fmt.ext, contentType);
+      const copy = new Uint8Array(bytes);
+      triggerBrowserDownload(new Blob([copy], { type: mime }), filename);
+      recordDownload(video, fmt);
+      setDownloadNotice(`Unduhan ${fmt.label} selesai.`);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return;
+      }
+      setDownloadNotice("");
+      setDownloadError(
+        err instanceof Error && err.message
+          ? err.message
+          : `Gagal mengunduh ${fmt.label}. Coba pilihan format lain.`
+      );
+    } finally {
+      if (dlAbortRef.current === controller) {
+        dlAbortRef.current = null;
+      }
+      setClientDownloadId(null);
+    }
+  }
+
   function removeHistoryItem(id: string) {
     const next = history.filter((item) => item.id !== id);
     persistLocalHistory(next);
@@ -968,40 +1090,25 @@ export function VideoDownloader() {
       </svg>
     );
 
-    if (fmt.fallbackUrl) {
-      const isDownloadingThis = clientDownloadId === fmt.formatId;
-      return (
-        <button
-          type="button"
-          disabled={clientDownloadId !== null}
-          onClick={() => void handleClientFallbackDownload(video, fmt)}
-          className={className}
-        >
-          {icon}
-          <span>{isDownloadingThis ? "Mengunduh..." : labelText}</span>
-        </button>
-      );
-    }
-
+    const isDownloadingThis = clientDownloadId === fmt.formatId;
     return (
-      <a
-        href={buildServerDownloadHref(video.sourceUrl, fmt)}
-        download
-        onClick={() => {
-          setDownloadNotice(
-            fmt.needsMux
-              ? `Menyiapkan ${fmt.label} (menggabungkan video dan audio), unduhan akan mulai otomatis.`
-              : `Memulai unduhan ${fmt.label}.`
-          );
-          recordDownload(video, fmt);
-        }}
+      <button
+        type="button"
+        disabled={clientDownloadId !== null}
+        onClick={() =>
+          void (fmt.fallbackUrl
+            ? handleClientFallbackDownload(video, fmt)
+            : handleServerDownload(video, fmt))
+        }
         className={className}
       >
         {icon}
-        <span>{labelText}</span>
-      </a>
+        <span>{isDownloadingThis ? "Mengunduh..." : labelText}</span>
+      </button>
     );
   }
+
+  const hasUrlInput = urlInput.length > 0;
 
   return (
     <div className="space-y-10">
@@ -1055,7 +1162,7 @@ export function VideoDownloader() {
           </div>
 
           <div className="flex flex-col sm:flex-row gap-3">
-            <div className="relative flex-1 flex items-center">
+            <div className="flex-1 flex items-center min-h-[48px] rounded-xl border border-[var(--border)] bg-[var(--bg)] focus-within:outline-2 focus-within:outline-[var(--accent)] focus-within:outline-offset-2">
               <input
                 ref={inputRef}
                 id="video-url"
@@ -1067,50 +1174,50 @@ export function VideoDownloader() {
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
                 placeholder="Tempel tautan video..."
-                className={`w-full min-h-[48px] pl-4 ${
-                  detectedPlatform ? "pr-24" : "pr-4"
-                } rounded-xl border border-[var(--border)] bg-[var(--bg)] text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono`}
+                className="flex-1 min-w-0 min-h-[46px] pl-4 pr-2 bg-transparent text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono focus:outline-none"
               />
-              {detectedPlatform ? (
-                <span className="absolute right-3 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)]">
-                  {detectedPlatform}
-                </span>
+              {hasUrlInput ? (
+                <div className="flex items-center gap-1 pr-1.5 shrink-0">
+                  {detectedPlatform ? (
+                    <span className="px-2 py-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)]">
+                      {detectedPlatform}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrlInput("");
+                      setClipboardNotice("");
+                      inputRef.current?.focus();
+                    }}
+                    aria-label="Hapus isi tautan"
+                    title="Hapus tautan"
+                    className="h-9 w-9 rounded-lg text-[var(--muted)] hover:text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors inline-flex items-center justify-center"
+                  >
+                    <svg
+                      width="15"
+                      height="15"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
+                  </button>
+                </div>
               ) : null}
             </div>
 
             <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={handlePasteClipboard}
-                className="min-h-[48px] px-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] active:scale-[0.99] transition-colors inline-flex items-center gap-2"
-              >
-                <svg
-                  width="16"
-                  height="16"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
-                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
-                </svg>
-                <span>Tempel</span>
-              </button>
-
-              {urlInput ? (
+              {!hasUrlInput ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setUrlInput("");
-                    setClipboardNotice("");
-                    inputRef.current?.focus();
-                  }}
-                  aria-label="Hapus isi tautan"
-                  className="min-h-[48px] min-w-[48px] px-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors inline-flex items-center justify-center"
+                  onClick={handlePasteClipboard}
+                  className="min-h-[48px] px-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] active:scale-[0.99] transition-colors inline-flex items-center gap-2"
                 >
                   <svg
                     width="16"
@@ -1123,8 +1230,10 @@ export function VideoDownloader() {
                     strokeLinejoin="round"
                     aria-hidden="true"
                   >
-                    <path d="M18 6 6 18M6 6l12 12" />
+                    <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
+                    <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
                   </svg>
+                  <span>Tempel</span>
                 </button>
               ) : null}
 

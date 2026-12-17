@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler
@@ -60,25 +61,37 @@ def build_content_disposition(filename: str) -> str:
 def resolve_tikwm_stream(source_url: str, key: str) -> tuple[bool, dict[str, Any], str]:
     try:
         endpoint = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": source_url, "hd": 1})
-        req = urllib.request.Request(
-            endpoint,
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        payload: dict[str, Any] = {}
+        for attempt in range(2):
+            req = urllib.request.Request(
+                endpoint,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if payload.get("code") == -1 and attempt == 0:
+                time.sleep(1.1)
+                continue
+            break
         data = payload.get("data") or {}
-        stream_url = data.get(key) or data.get("play") or ""
-        if not stream_url or not str(stream_url).startswith(("http://", "https://")):
+        if key == "music":
+            raw_stream = data.get("music") or ""
+        else:
+            raw_stream = data.get(key) or data.get("play") or data.get("hdplay") or ""
+        stream_url = str(raw_stream).strip()
+        if stream_url.startswith("/"):
+            stream_url = urllib.parse.urljoin("https://www.tikwm.com", stream_url)
+        if not stream_url or not stream_url.startswith(("http://", "https://")):
             return False, {}, "Stream TikTok tidak tersedia."
-        ok, err = is_safe_public_url(str(stream_url))
+        ok, err = is_safe_public_url(stream_url)
         if not ok:
             return False, {}, err
         ext = "mp3" if key == "music" else "mp4"
         return (
             True,
             {
-                "streamUrl": str(stream_url),
+                "streamUrl": stream_url,
                 "headers": {"User-Agent": "Mozilla/5.0", "Referer": "https://www.tikwm.com/"},
                 "ext": ext,
                 "title": data.get("title") or "tiktok-video",
@@ -244,15 +257,20 @@ def build_ytdlp_attempts(platform: str) -> list[dict[str, Any]]:
 
 
 def resolve_ytdlp_targets(
-    source_url: str, format_id: str, mux: bool
+    source_url: str, format_id: str, mux: bool, kind: str = ""
 ) -> tuple[bool, dict[str, Any], str]:
     platform = detect_platform(source_url)
+    is_audio = kind == "audio" or format_id == "audio"
     for base_opts in build_ytdlp_attempts(platform):
         ydl_opts = dict(base_opts)
         if mux:
-            ydl_opts["format"] = f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/best"
+            ydl_opts["format"] = f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/best[ext=mp4]/best"
+        elif is_audio:
+            ydl_opts["format"] = f"{format_id}/bestaudio/best" if format_id and format_id != "best" else "bestaudio/best"
+        elif format_id and format_id != "best":
+            ydl_opts["format"] = f"{format_id}/best[ext=mp4]/best"
         else:
-            ydl_opts["format"] = format_id if format_id and format_id != "best" else "best[ext=mp4]/best"
+            ydl_opts["format"] = "best[ext=mp4]/best"
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -262,6 +280,7 @@ def resolve_ytdlp_targets(
                 if "entries" in info and info["entries"]:
                     info = next((e for e in info["entries"] if e), None) or info
 
+                cookiejar = ydl.cookiejar
                 title = str(info.get("title") or "ambilvideo")
                 requested = info.get("requested_formats") or []
                 if mux and len(requested) >= 2:
@@ -279,13 +298,14 @@ def resolve_ytdlp_targets(
                                 "userAgent": ua,
                                 "ext": "mp4",
                                 "title": title,
+                                "cookiejar": cookiejar,
                             },
                             "",
                         )
 
                 stream_url = str(info.get("url") or "")
                 headers = info.get("http_headers") or {}
-                ext = str(info.get("ext") or "mp4")
+                ext = str(info.get("ext") or ("m4a" if is_audio else "mp4"))
                 if not stream_url:
                     for fmt in info.get("formats") or []:
                         if str(fmt.get("format_id")) == str(format_id) and fmt.get("url"):
@@ -305,6 +325,7 @@ def resolve_ytdlp_targets(
                                 "headers": headers,
                                 "ext": ext,
                                 "title": title,
+                                "cookiejar": cookiejar,
                             },
                             "",
                         )
@@ -363,6 +384,7 @@ class handler(BaseHTTPRequestHandler):
             return
 
         mux_requested = mode == "mux"
+        media_kind = (params.get("type") or [""])[0].strip().lower()
         platform = detect_platform(source_url)
 
         if format_id.startswith("tikwm:"):
@@ -370,7 +392,8 @@ class handler(BaseHTTPRequestHandler):
             if not ok:
                 self._send_text(422, err)
                 return
-            self._stream_direct(target)
+            if not self._stream_direct(target):
+                self._send_text(502, "Koneksi ke server media terputus saat mengunduh.")
             return
 
         if format_id == "ig:embed":
@@ -378,7 +401,8 @@ class handler(BaseHTTPRequestHandler):
             if not ok:
                 self._send_text(422, err)
                 return
-            self._stream_direct(target)
+            if not self._stream_direct(target):
+                self._send_text(502, "Koneksi ke server media terputus saat mengunduh.")
             return
 
         if format_id.startswith("inv:"):
@@ -388,18 +412,26 @@ class handler(BaseHTTPRequestHandler):
                 self._send_text(422, err)
                 return
             if target.get("mode") == "mux":
-                self._stream_pipe_mux(target)
+                if not self._stream_pipe_mux(target):
+                    self._send_text(422, "Gagal menggabungkan video dan audio.")
             else:
-                self._stream_direct(target)
+                if not self._stream_direct(target):
+                    self._send_text(502, "Koneksi ke server media terputus saat mengunduh.")
             return
 
-        ok, target, err = resolve_ytdlp_targets(source_url, format_id, mux_requested)
+        ok, target, err = resolve_ytdlp_targets(source_url, format_id, mux_requested, kind=media_kind)
         if not ok and platform == "YouTube":
             clean_itag = re.sub(r"[^0-9]", "", format_id)
             if clean_itag:
                 ok, target, err = resolve_invidious_targets(source_url, clean_itag, mux_requested)
 
         if not ok:
+            if platform == "TikTok":
+                tikwm_key = "music" if (media_kind == "audio" or format_id == "audio") else "hdplay"
+                ok_tk, target_tk, err_tk = resolve_tikwm_stream(source_url, tikwm_key)
+                if ok_tk and self._stream_direct(target_tk):
+                    return
+                err = err_tk or err
             self._send_text(422, err)
             return
 
@@ -415,9 +447,18 @@ class handler(BaseHTTPRequestHandler):
             self._send_text(422, "Gagal menggabungkan video dan audio dari platform sumber.")
             return
 
-        self._stream_direct(target)
+        if self._stream_direct(target):
+            return
 
-    def _stream_direct(self, target: dict[str, Any]):
+        if platform == "TikTok":
+            tikwm_key = "music" if (media_kind == "audio" or format_id == "audio") else "hdplay"
+            ok_tk, target_tk, _ = resolve_tikwm_stream(source_url, tikwm_key)
+            if ok_tk and self._stream_direct(target_tk):
+                return
+
+        self._send_text(502, "Koneksi ke server media terputus saat mengunduh.")
+
+    def _stream_direct(self, target: dict[str, Any]) -> bool:
         urls_to_try = [target["streamUrl"]]
         if target.get("fallbackUrl"):
             urls_to_try.append(target["fallbackUrl"])
@@ -430,6 +471,13 @@ class handler(BaseHTTPRequestHandler):
         if "User-Agent" not in req_headers:
             req_headers["User-Agent"] = "Mozilla/5.0"
 
+        cookiejar = target.get("cookiejar")
+        opener = (
+            urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookiejar))
+            if cookiejar is not None
+            else urllib.request.build_opener()
+        )
+
         filename = sanitize_filename(target["title"], target["ext"])
         headers_sent = False
 
@@ -439,8 +487,10 @@ class handler(BaseHTTPRequestHandler):
                 continue
             upstream_req = urllib.request.Request(candidate_url, headers=req_headers, method="GET")
             try:
-                with urllib.request.urlopen(upstream_req, timeout=30) as upstream:
+                with opener.open(upstream_req, timeout=30) as upstream:
                     content_type = upstream.headers.get("Content-Type") or "application/octet-stream"
+                    if content_type.lower().startswith("text/html"):
+                        continue
                     content_length = upstream.headers.get("Content-Length")
 
                     self.send_response(200)
@@ -458,16 +508,15 @@ class handler(BaseHTTPRequestHandler):
                             break
                         self.wfile.write(chunk)
                         self.wfile.flush()
-                return
+                return True
             except BrokenPipeError:
-                return
+                return True
             except Exception:
                 if headers_sent:
-                    return
+                    return True
                 continue
 
-        if not headers_sent:
-            self._send_text(502, "Koneksi ke server media terputus saat mengunduh.")
+        return False
 
     def _stream_pipe_mux(self, target: dict[str, Any]) -> bool:
         ffmpeg_exe = get_ffmpeg_exe()

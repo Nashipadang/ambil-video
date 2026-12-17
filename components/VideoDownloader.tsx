@@ -1004,7 +1004,7 @@ export function VideoDownloader() {
   }
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-10">
       {isClerkClientEnabled ? (
         <ClerkSyncBridge onAuthChange={setIsSignedIn} />
       ) : null}
@@ -1012,43 +1012,47 @@ export function VideoDownloader() {
       <section
         id="unduh"
         aria-label="Pengunduh video"
-        className="border border-[var(--border)] bg-[var(--surface)] rounded-2xl p-5 sm:p-7 space-y-4"
+        className="border border-[var(--border)] bg-[var(--surface)] rounded-2xl p-5 sm:p-7 space-y-5 shadow-[0_1px_3px_rgba(22,22,21,0.04)]"
       >
-        <div
-          role="group"
-          aria-label="Prioritas format unduhan"
-          className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1"
-        >
-          <button
-            type="button"
-            onClick={() => handlePreferredTypeChange("video")}
-            aria-pressed={preferredType === "video"}
-            className={`min-h-[36px] px-3 rounded-md text-xs font-medium transition-colors ${
-              preferredType === "video"
-                ? "bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)]"
-                : "text-[var(--muted)] hover:text-[var(--ink)]"
-            }`}
-          >
-            Prioritas Video
-          </button>
-          <button
-            type="button"
-            onClick={() => handlePreferredTypeChange("audio")}
-            aria-pressed={preferredType === "audio"}
-            className={`min-h-[36px] px-3 rounded-md text-xs font-medium transition-colors ${
-              preferredType === "audio"
-                ? "bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)]"
-                : "text-[var(--muted)] hover:text-[var(--ink)]"
-            }`}
-          >
-            Prioritas Audio
-          </button>
-        </div>
-
-        <form onSubmit={handleSubmit} noValidate className="space-y-3">
-          <label htmlFor="video-url" className="sr-only">
-            Tautan video
-          </label>
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label
+              htmlFor="video-url"
+              className="text-sm font-semibold text-[var(--ink)]"
+            >
+              Tautan Video
+            </label>
+            <div
+              role="group"
+              aria-label="Prioritas format unduhan"
+              className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-1"
+            >
+              <button
+                type="button"
+                onClick={() => handlePreferredTypeChange("video")}
+                aria-pressed={preferredType === "video"}
+                className={`min-h-[36px] px-3 rounded-lg text-xs font-medium transition-colors ${
+                  preferredType === "video"
+                    ? "bg-[var(--surface)] text-[var(--ink)] shadow-xs"
+                    : "text-[var(--muted)] hover:text-[var(--ink)]"
+                }`}
+              >
+                Prioritas Video
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePreferredTypeChange("audio")}
+                aria-pressed={preferredType === "audio"}
+                className={`min-h-[36px] px-3 rounded-lg text-xs font-medium transition-colors ${
+                  preferredType === "audio"
+                    ? "bg-[var(--surface)] text-[var(--ink)] shadow-xs"
+                    : "text-[var(--muted)] hover:text-[var(--ink)]"
+                }`}
+              >
+                Prioritas Audio
+              </button>
+            </div>
+          </div>
 
           <div className="flex flex-col sm:flex-row gap-3">
             <div className="relative flex-1 flex items-center">
@@ -1062,7 +1066,7 @@ export function VideoDownloader() {
                 spellCheck={false}
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="URL IG, YouTube, TikTok..."
+                placeholder="Tempel tautan video..."
                 className={`w-full min-h-[48px] pl-4 ${
                   detectedPlatform ? "pr-24" : "pr-4"
                 } rounded-xl border border-[var(--border)] bg-[var(--bg)] text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono`}
@@ -1143,10 +1147,15 @@ export function VideoDownloader() {
           ) : null}
         </form>
 
-        <div
-          aria-live="polite"
-          className={requestState.status === "idle" ? "" : "pt-2"}
-        >
+        <div aria-live="polite" className="pt-1">
+          {requestState.status === "idle" ? (
+            <div className="border-t border-[var(--border)] pt-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[var(--muted)]">
+              <p>Didukung: Instagram, YouTube, TikTok, X, dan Facebook</p>
+              <p className="font-mono text-[11px]">
+                Otomatis 1080p atau tertinggi
+              </p>
+            </div>
+          ) : null}
 
           {requestState.status === "loading" ? (
             <div className="border border-[var(--border)] bg-[var(--bg)] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1360,12 +1369,19 @@ export function VideoDownloader() {
       <section
         id="riwayat"
         aria-labelledby="history-heading"
-        className="space-y-3"
+        className="space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 id="history-heading" className="text-base font-semibold">
-            Riwayat
-          </h2>
+          <div>
+            <h2 id="history-heading" className="text-base font-semibold">
+              Riwayat Unduhan
+            </h2>
+            <p className="text-xs text-[var(--muted)] mt-0.5">
+              {isSignedIn
+                ? "Tersinkronisasi ke akun Anda."
+                : "Disimpan di browser ini. Masuk akun untuk sinkronisasi."}
+            </p>
+          </div>
 
           {history.length > 0 ? (
             <button
@@ -1373,14 +1389,14 @@ export function VideoDownloader() {
               onClick={clearHistory}
               className="min-h-[44px] px-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors"
             >
-              Hapus Semua
+              Bersihkan
             </button>
           ) : null}
         </div>
 
         {history.length === 0 ? (
           <div className="border border-dashed border-[var(--border)] rounded-xl p-4 text-sm text-[var(--muted)]">
-            Belum ada riwayat.
+            Belum ada riwayat unduhan.
           </div>
         ) : (
           <ul className="divide-y divide-[var(--border)] border border-[var(--border)] bg-[var(--surface)] rounded-xl overflow-hidden">

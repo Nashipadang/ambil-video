@@ -1174,7 +1174,7 @@ export function VideoDownloader() {
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
                 placeholder="Tempel tautan video..."
-                className="flex-1 min-w-0 min-h-[46px] pl-4 pr-2 bg-transparent text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono focus:outline-none"
+                className="flex-1 min-w-0 min-h-[46px] pl-4 pr-2 bg-transparent text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono focus:outline-none focus-visible:outline-none"
               />
               {hasUrlInput ? (
                 <div className="flex items-center gap-1 pr-1.5 shrink-0">

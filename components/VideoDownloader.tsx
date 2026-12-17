@@ -1062,8 +1062,10 @@ export function VideoDownloader() {
                 spellCheck={false}
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="Tempel tautan Instagram, YouTube, atau TikTok..."
-                className="w-full min-h-[48px] pl-4 pr-24 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono"
+                placeholder="URL IG, YouTube, TikTok..."
+                className={`w-full min-h-[48px] pl-4 ${
+                  detectedPlatform ? "pr-24" : "pr-4"
+                } rounded-xl border border-[var(--border)] bg-[var(--bg)] text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono`}
               />
               {detectedPlatform ? (
                 <span className="absolute right-3 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)]">

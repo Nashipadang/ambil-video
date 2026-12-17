@@ -34,12 +34,10 @@ export default function SignInPage() {
           />
         ) : (
           <section className="w-full max-w-md border border-[var(--border)] bg-[var(--surface)] rounded-xl p-6 space-y-4">
-            <h1 className="text-xl font-bold">Login Akun Belum Terhubung</h1>
+            <h1 className="text-xl font-bold">Login Belum Terhubung</h1>
             <p className="text-sm text-[var(--muted)] leading-relaxed">
-              Aplikasi tetap bisa dipakai penuh tanpa login untuk mengunduh video
-              Instagram, YouTube, dan TikTok. Untuk mengaktifkan login lintas
-              perangkat, pasang integrasi Clerk di Vercel Marketplace lalu
-              deploy ulang.
+              Video tetap bisa diunduh tanpa login. Hubungkan Clerk di Vercel
+              untuk mengaktifkan akun.
             </p>
             <div className="pt-2 flex flex-wrap gap-3">
               <Link

@@ -1004,58 +1004,50 @@ export function VideoDownloader() {
   }
 
   return (
-    <div className="space-y-10">
+    <div className="space-y-8">
       {isClerkClientEnabled ? (
         <ClerkSyncBridge onAuthChange={setIsSignedIn} />
       ) : null}
 
       <section
         id="unduh"
-        aria-labelledby="form-heading"
-        className="border border-[var(--border)] bg-[var(--surface)] rounded-2xl p-5 sm:p-7 space-y-5"
+        aria-label="Pengunduh video"
+        className="border border-[var(--border)] bg-[var(--surface)] rounded-2xl p-5 sm:p-7 space-y-4"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 id="form-heading" className="text-base font-semibold">
-            Tempel tautan video
-          </h2>
-          <div
-            role="group"
-            aria-label="Prioritas format unduhan"
-            className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1"
+        <div
+          role="group"
+          aria-label="Prioritas format unduhan"
+          className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg)] p-1"
+        >
+          <button
+            type="button"
+            onClick={() => handlePreferredTypeChange("video")}
+            aria-pressed={preferredType === "video"}
+            className={`min-h-[36px] px-3 rounded-md text-xs font-medium transition-colors ${
+              preferredType === "video"
+                ? "bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)]"
+                : "text-[var(--muted)] hover:text-[var(--ink)]"
+            }`}
           >
-            <button
-              type="button"
-              onClick={() => handlePreferredTypeChange("video")}
-              aria-pressed={preferredType === "video"}
-              className={`min-h-[36px] px-3 rounded-md text-xs font-medium transition-colors ${
-                preferredType === "video"
-                  ? "bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)]"
-                  : "text-[var(--muted)] hover:text-[var(--ink)]"
-              }`}
-            >
-              Prioritas Video
-            </button>
-            <button
-              type="button"
-              onClick={() => handlePreferredTypeChange("audio")}
-              aria-pressed={preferredType === "audio"}
-              className={`min-h-[36px] px-3 rounded-md text-xs font-medium transition-colors ${
-                preferredType === "audio"
-                  ? "bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)]"
-                  : "text-[var(--muted)] hover:text-[var(--ink)]"
-              }`}
-            >
-              Prioritas Audio
-            </button>
-          </div>
+            Prioritas Video
+          </button>
+          <button
+            type="button"
+            onClick={() => handlePreferredTypeChange("audio")}
+            aria-pressed={preferredType === "audio"}
+            className={`min-h-[36px] px-3 rounded-md text-xs font-medium transition-colors ${
+              preferredType === "audio"
+                ? "bg-[var(--surface)] text-[var(--ink)] border border-[var(--border)]"
+                : "text-[var(--muted)] hover:text-[var(--ink)]"
+            }`}
+          >
+            Prioritas Audio
+          </button>
         </div>
 
         <form onSubmit={handleSubmit} noValidate className="space-y-3">
-          <label
-            htmlFor="video-url"
-            className="block text-sm font-medium text-[var(--muted)]"
-          >
-            URL Video (Instagram, YouTube, TikTok, atau platform publik lain)
+          <label htmlFor="video-url" className="sr-only">
+            Tautan video
           </label>
 
           <div className="flex flex-col sm:flex-row gap-3">
@@ -1070,7 +1062,7 @@ export function VideoDownloader() {
                 spellCheck={false}
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="https://www.instagram.com/reel/... atau https://youtu.be/..."
+                placeholder="Tempel tautan Instagram, YouTube, atau TikTok..."
                 className="w-full min-h-[48px] pl-4 pr-24 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-sm text-[var(--ink)] placeholder:text-[var(--muted)] font-mono"
               />
               {detectedPlatform ? (
@@ -1149,16 +1141,10 @@ export function VideoDownloader() {
           ) : null}
         </form>
 
-        <div aria-live="polite" className="pt-2">
-          {requestState.status === "idle" ? (
-            <div className="border-t border-[var(--border)] pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[var(--muted)]">
-              <p>
-                Mendukung tautan publik Instagram Reels/Post, YouTube/Shorts,
-                TikTok, X, dan Facebook.
-              </p>
-              <p className="font-mono">Default 1080p atau tertinggi</p>
-            </div>
-          ) : null}
+        <div
+          aria-live="polite"
+          className={requestState.status === "idle" ? "" : "pt-2"}
+        >
 
           {requestState.status === "loading" ? (
             <div className="border border-[var(--border)] bg-[var(--bg)] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1257,11 +1243,11 @@ export function VideoDownloader() {
                       {readyVideo.platform}
                     </span>
                     {readyVideo.duration ? (
-                      <span>Durasi {readyVideo.duration}</span>
+                      <span>{readyVideo.duration}</span>
                     ) : null}
                     {readyVideo.author ? (
                       <span className="truncate max-w-[220px]">
-                        Oleh {readyVideo.author}
+                        {readyVideo.author}
                       </span>
                     ) : null}
                   </div>
@@ -1275,10 +1261,10 @@ export function VideoDownloader() {
                     <div className="space-y-0.5">
                       <p className="text-xs font-medium text-[var(--muted)]">
                         {preferredType === "audio"
-                          ? "Pilihan Utama (Audio)"
+                          ? "Audio Utama"
                           : has1080
-                            ? "Pilihan Utama (1080p)"
-                            : "Pilihan Utama (Resolusi Tertinggi)"}
+                            ? "Pilihan Utama"
+                            : "Resolusi Tertinggi"}
                       </p>
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold">
@@ -1325,7 +1311,7 @@ export function VideoDownloader() {
 
                 <div className="space-y-2">
                   <p className="text-xs font-medium text-[var(--muted)]">
-                    Semua pilihan resolusi dan audio:
+                    Semua format
                   </p>
                   <ul className="divide-y divide-[var(--border)] border border-[var(--border)] rounded-xl overflow-hidden bg-[var(--bg)]">
                     {getOrderedFormats(readyVideo.formats).map((fmt) => {
@@ -1372,19 +1358,12 @@ export function VideoDownloader() {
       <section
         id="riwayat"
         aria-labelledby="history-heading"
-        className="space-y-4"
+        className="space-y-3"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 id="history-heading" className="text-base font-semibold">
-              Riwayat Unduhan
-            </h2>
-            <p className="text-xs text-[var(--muted)] mt-0.5">
-              {isSignedIn
-                ? "Tersinkronisasi ke akun Anda."
-                : "Disimpan lokal di browser ini. Masuk akun jika ingin sinkronisasi antar perangkat."}
-            </p>
-          </div>
+          <h2 id="history-heading" className="text-base font-semibold">
+            Riwayat
+          </h2>
 
           {history.length > 0 ? (
             <button
@@ -1392,15 +1371,14 @@ export function VideoDownloader() {
               onClick={clearHistory}
               className="min-h-[44px] px-3.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)] transition-colors"
             >
-              Bersihkan Riwayat
+              Hapus Semua
             </button>
           ) : null}
         </div>
 
         {history.length === 0 ? (
-          <div className="border border-dashed border-[var(--border)] rounded-xl p-5 text-sm text-[var(--muted)]">
-            Belum ada riwayat unduhan. Hasil video yang Anda unduh akan muncul
-            di sini agar mudah diambil ulang.
+          <div className="border border-dashed border-[var(--border)] rounded-xl p-4 text-sm text-[var(--muted)]">
+            Belum ada riwayat.
           </div>
         ) : (
           <ul className="divide-y divide-[var(--border)] border border-[var(--border)] bg-[var(--surface)] rounded-xl overflow-hidden">

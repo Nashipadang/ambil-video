@@ -36,9 +36,8 @@ export default function SignUpPage() {
           <section className="w-full max-w-md border border-[var(--border)] bg-[var(--surface)] rounded-xl p-6 space-y-4">
             <h1 className="text-xl font-bold">Registrasi Belum Terhubung</h1>
             <p className="text-sm text-[var(--muted)] leading-relaxed">
-              Anda tidak perlu mendaftar untuk mengunduh video. Fitur akun
-              opsional akan aktif otomatis setelah integrasi Clerk dipasang di
-              Vercel Marketplace.
+              Video tetap bisa diunduh tanpa daftar. Hubungkan Clerk di Vercel
+              untuk mengaktifkan akun.
             </p>
             <div className="pt-2 flex flex-wrap gap-3">
               <Link

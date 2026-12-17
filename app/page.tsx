@@ -1,4 +1,5 @@
 import { AuthControls } from "@/components/AuthControls";
+import { BrandMark } from "@/components/BrandMark";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { VideoDownloader } from "@/components/VideoDownloader";
 
@@ -10,9 +11,10 @@ export default function HomePage() {
           <div className="flex items-center gap-6">
             <a
               href="#unduh"
-              className="text-lg font-bold tracking-tight hover:opacity-80 transition-opacity"
+              className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight hover:opacity-80 transition-opacity"
             >
-              AmbilVideo
+              <BrandMark />
+              <span>AmbilVideo</span>
             </a>
             <nav aria-label="Navigasi utama" className="hidden sm:flex items-center gap-4">
               <a

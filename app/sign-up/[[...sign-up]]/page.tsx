@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { SignUp } from "@clerk/nextjs";
+import { BrandMark } from "@/components/BrandMark";
 import { isClerkClientEnabled } from "@/lib/auth-config";
 
 export default function SignUpPage() {
@@ -9,9 +10,10 @@ export default function SignUpPage() {
         <div className="mx-auto max-w-4xl px-4 sm:px-6 h-16 flex items-center justify-between">
           <Link
             href="/"
-            className="text-lg font-bold tracking-tight hover:opacity-80 transition-opacity"
+            className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight hover:opacity-80 transition-opacity"
           >
-            AmbilVideo
+            <BrandMark />
+            <span>AmbilVideo</span>
           </Link>
           <Link
             href="/"
